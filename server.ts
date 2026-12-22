@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import crypto from 'crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -13,6 +14,7 @@ import {
 } from './src/lib/scheduleParser.ts';
 import {
   COHORT_MAP,
+  type AdminStatus,
   type CohortId,
   type ParsedSchedule,
   type ScheduleApiResponse,
@@ -32,6 +34,113 @@ const ORIGINAL_CSV_PATH = path.resolve(
 const DATA_DIR = path.resolve(__dirname, 'data');
 const STATE_PATH = path.resolve(DATA_DIR, 'schedule-state.json');
 
+// Session signing secret: use env var if set, else ephemeral in-memory random bytes
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+    ? process.env.SESSION_SECRET
+    : crypto.randomBytes(32).toString('hex');
+const TOKEN_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const revokedTokenIds = new Set<string>();
+
+// Simple sliding-window rate limiter for admin login/setup attempts
+const loginAttempts = new Map<string, number[]>();
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+const MAX_ATTEMPTS = 8;
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const recent = (loginAttempts.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  loginAttempts.set(ip, recent);
+  return recent.length >= MAX_ATTEMPTS;
+}
+
+function recordAttempt(ip: string): void {
+  const now = Date.now();
+  const recent = (loginAttempts.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  recent.push(now);
+  loginAttempts.set(ip, recent);
+}
+
+function clearAttempts(ip: string): void {
+  loginAttempts.delete(ip);
+}
+
+function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordScrypt(password: string, stored: string): boolean {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hashHex] = parts;
+  if (!salt || !hashHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(hashHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function verifyPlainConstantTime(input: string, secret: string): boolean {
+  const a = crypto.createHash('sha256').update(input).digest();
+  const b = crypto.createHash('sha256').update(secret).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function signAdminToken(): string {
+  const payload = {
+    role: 'admin',
+    jti: crypto.randomBytes(12).toString('hex'),
+    exp: Date.now() + TOKEN_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyAdminToken(token: string | null): { valid: boolean; jti?: string } {
+  if (!token) return { valid: false };
+  const dot = token.indexOf('.');
+  if (dot <= 0) return { valid: false };
+  const encoded = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  if (!encoded || !sig) return { valid: false };
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { valid: false };
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as {
+      role?: string;
+      jti?: string;
+      exp?: number;
+    };
+    if (payload.role !== 'admin' || typeof payload.exp !== 'number' || !payload.jti) {
+      return { valid: false };
+    }
+    if (Date.now() > payload.exp) return { valid: false };
+    if (revokedTokenIds.has(payload.jti)) return { valid: false };
+    return { valid: true, jti: payload.jti };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function extractBearerToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return null;
+  return auth.slice(7).trim() || null;
+}
+
 interface PersistedState {
   sequence: number;
   lastSyncedAt: string;
@@ -39,6 +148,11 @@ interface PersistedState {
   sourceConfig: SheetSourceConfig;
   schedule: ParsedSchedule;
   logs: SyncLogEntry[];
+  adminPasswordHash?: string;
+}
+
+function getEnvAdminPassword(): string {
+  return (process.env.ADMIN_PASSWORD ?? '').trim();
 }
 
 function loadOriginalCsv(): string {
@@ -46,6 +160,19 @@ function loadOriginalCsv(): string {
     throw new Error('Berkas simulasi jadwal Gedung L tidak ditemukan.');
   }
   return fs.readFileSync(ORIGINAL_CSV_PATH, 'utf-8');
+}
+
+function createEmptySourceConfig(): SheetSourceConfig {
+  return {
+    mode: 'master',
+    masterUrl: '',
+    cohortUrls: {
+      '2026': '',
+      '2025': '',
+      '2024': '',
+      '2023': '',
+    },
+  };
 }
 
 function createInitialState(): PersistedState {
@@ -56,16 +183,7 @@ function createInitialState(): PersistedState {
     sequence: 1,
     lastSyncedAt: now,
     sourceLabel: 'SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L (Berkas Asli)',
-    sourceConfig: {
-      mode: 'master',
-      masterUrl: '',
-      cohortUrls: {
-        '2026': '',
-        '2025': '',
-        '2024': '',
-        '2023': '',
-      },
-    },
+    sourceConfig: createEmptySourceConfig(),
     schedule,
     logs: [
       {
@@ -106,7 +224,11 @@ function saveState(state: PersistedState): void {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf-8');
+    const resolved = path.resolve(DATA_DIR, path.basename(STATE_PATH));
+    if (!resolved.startsWith(DATA_DIR + path.sep)) {
+      throw new Error('Path penyimpanan tidak valid.');
+    }
+    fs.writeFileSync(resolved, JSON.stringify(state, null, 2), 'utf-8');
   } catch (err) {
     console.error('Gagal menyimpan schedule-state.json:', err);
   }
@@ -139,7 +261,6 @@ function normalizeGoogleSheetCsvUrl(input: string): string {
     throw new Error('Path tautan bukan merupakan dokumen Google Sheets.');
   }
 
-  // Already a direct CSV export link
   if (
     parsed.searchParams.get('format') === 'csv' ||
     parsed.searchParams.get('output') === 'csv'
@@ -147,7 +268,6 @@ function normalizeGoogleSheetCsvUrl(input: string): string {
     return parsed.toString();
   }
 
-  // Published to web link: /spreadsheets/d/e/<pubId>/pubhtml
   const pubMatch = parsed.pathname.match(/^\/spreadsheets\/d\/e\/([A-Za-z0-9_-]+)\/pub/);
   if (pubMatch) {
     const pubId = pubMatch[1];
@@ -159,7 +279,6 @@ function normalizeGoogleSheetCsvUrl(input: string): string {
     return url.toString();
   }
 
-  // Standard edit/view link: /spreadsheets/d/<id>/edit#gid=123
   const docMatch = parsed.pathname.match(/^\/spreadsheets\/d\/([A-Za-z0-9_-]+)/);
   if (docMatch) {
     const docId = docMatch[1];
@@ -179,30 +298,67 @@ function normalizeGoogleSheetCsvUrl(input: string): string {
   );
 }
 
+function isAllowedRedirectHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'docs.google.com' || lower.endsWith('.googleusercontent.com');
+}
+
+const MAX_CSV_BYTES = 5 * 1024 * 1024; // 5 MB
+
 async function fetchGoogleSheetCsv(rawUrl: string): Promise<string> {
-  const csvUrl = normalizeGoogleSheetCsvUrl(rawUrl);
+  let currentUrl = normalizeGoogleSheetCsvUrl(rawUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
+
   try {
-    const response = await fetch(csvUrl, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: {
-        Accept: 'text/csv,text/plain;q=0.9,*/*;q=0.1',
-      },
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Google Sheets mengembalikan status ${response.status}. Pastikan akses tautan sudah diset ke "Siapa saja yang memiliki tautan dapat melihat" atau sudah dipublikasikan ke web (CSV).`
-      );
+    for (let hop = 0; hop < 5; hop++) {
+      const parsed = new URL(currentUrl);
+      if (parsed.protocol !== 'https:' || !isAllowedRedirectHost(parsed.hostname)) {
+        throw new Error('Pengalihan URL mengarah ke domain di luar Google Sheets dan diblokir.');
+      }
+
+      const response = await fetch(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: {
+          Accept: 'text/csv,text/plain;q=0.9,*/*;q=0.1',
+        },
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const loc = response.headers.get('location');
+        if (!loc) {
+          throw new Error('Pengalihan Google Sheets tidak menyertakan alamat tujuan.');
+        }
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          `Google Sheets mengembalikan status ${response.status}. Pastikan akses tautan sudah diset ke "Siapa saja yang memiliki tautan dapat melihat" atau sudah dipublikasikan ke web (CSV).`
+        );
+      }
+
+      const contentLen = Number(response.headers.get('content-length') ?? 0);
+      if (contentLen > MAX_CSV_BYTES) {
+        throw new Error('Ukuran berkas CSV terlalu besar (maksimal 5 MB).');
+      }
+
+      const text = await response.text();
+      if (Buffer.byteLength(text, 'utf-8') > MAX_CSV_BYTES) {
+        throw new Error('Ukuran berkas CSV terlalu besar (maksimal 5 MB).');
+      }
+
+      if (/^\s*<!doctype html/i.test(text) || /<html/i.test(text.slice(0, 300))) {
+        throw new Error(
+          'Tautan mengembalikan halaman HTML, bukan data CSV. Pastikan spreadsheet bersifat publik atau gunakan opsi File → Bagikan → Publikasikan ke web → CSV.'
+        );
+      }
+      return text;
     }
-    const text = await response.text();
-    if (/^\s*<!doctype html/i.test(text) || /<html/i.test(text.slice(0, 300))) {
-      throw new Error(
-        'Tautan mengembalikan halaman HTML, bukan data CSV. Pastikan spreadsheet bersifat publik atau gunakan opsi File → Bagikan → Publikasikan ke web → CSV.'
-      );
-    }
-    return text;
+
+    throw new Error('Terlalu banyak pengalihan URL dari Google Sheets.');
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('Waktu permintaan ke Google Sheets habis. Silakan coba lagi.');
@@ -220,21 +376,154 @@ function isValidCohortFilter(value: string): value is CohortId {
 async function startServer() {
   let state = loadState();
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
-  const buildApiResponse = (): ScheduleApiResponse => ({
+  // Security headers (no X-Frame-Options so iframe preview continues working)
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  app.use(express.json({ limit: '2mb' }));
+
+  const isAdminAuthenticated = (req: Request): boolean => {
+    return verifyAdminToken(extractBearerToken(req)).valid;
+  };
+
+  const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+    if (!isAdminAuthenticated(req)) {
+      res.status(401).json({
+        error: 'Akses khusus pemilik/admin. Silakan masuk terlebih dahulu.',
+      });
+      return;
+    }
+    next();
+  };
+
+  const buildApiResponse = (includePrivateConfig: boolean): ScheduleApiResponse => ({
     sequence: state.sequence,
     lastSyncedAt: state.lastSyncedAt,
     sourceLabel: state.sourceLabel,
-    sourceConfig: state.sourceConfig,
+    sourceConfig: includePrivateConfig ? state.sourceConfig : createEmptySourceConfig(),
     schedule: state.schedule,
     logs: state.logs.slice(0, 20),
   });
 
-  app.get('/api/schedule', (_req: Request, res: Response) => {
-    res.json(buildApiResponse());
+  // Public read-only schedule endpoint (safe for students, lecturers, staff)
+  app.get('/api/schedule', (req: Request, res: Response) => {
+    const authed = isAdminAuthenticated(req);
+    res.json(buildApiResponse(authed));
   });
 
+  // Admin auth status endpoint (never exposes password or hash)
+  app.get('/api/admin/status', (req: Request, res: Response) => {
+    const envSet = getEnvAdminPassword().length > 0;
+    const hashSet = Boolean(state.adminPasswordHash);
+    const status: AdminStatus = {
+      mode: 'server',
+      configured: envSet || hashSet,
+      isSetupRequired: !envSet && !hashSet,
+      authenticated: isAdminAuthenticated(req),
+    };
+    res.json(status);
+  });
+
+  // One-time first-run admin password setup (locked once env password or saved hash exists)
+  app.post('/api/admin/setup', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(ip)) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan. Silakan tunggu 15 menit.',
+      });
+      return;
+    }
+    if (getEnvAdminPassword().length > 0 || state.adminPasswordHash) {
+      res.status(403).json({
+        error: 'Akun admin sudah diatur dan terkunci. Gunakan form login.',
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (password.length < 8 || password.length > 128) {
+      recordAttempt(ip);
+      res.status(400).json({
+        error: 'Password admin harus terdiri dari 8 sampai 128 karakter.',
+      });
+      return;
+    }
+
+    state = {
+      ...state,
+      adminPasswordHash: hashPasswordScrypt(password),
+    };
+    saveState(state);
+    clearAttempts(ip);
+
+    const token = signAdminToken();
+    res.json({
+      token,
+      schedule: buildApiResponse(true),
+    });
+  });
+
+  // Admin login endpoint (rate-limited, timing-safe check)
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(ip)) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan login gagal. Silakan tunggu 15 menit.',
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      recordAttempt(ip);
+      res.status(400).json({ error: 'Masukkan password admin.' });
+      return;
+    }
+
+    const envPass = getEnvAdminPassword();
+    let ok = false;
+    if (envPass.length > 0) {
+      // Configured environment secret always overrides any claimed fallback hash
+      ok = verifyPlainConstantTime(password, envPass);
+    } else if (state.adminPasswordHash) {
+      ok = verifyPasswordScrypt(password, state.adminPasswordHash);
+    } else {
+      res.status(400).json({
+        error: 'Password admin belum diatur. Lakukan pengaturan awal terlebih dahulu.',
+      });
+      return;
+    }
+
+    if (!ok) {
+      recordAttempt(ip);
+      res.status(401).json({ error: 'Password admin salah.' });
+      return;
+    }
+
+    clearAttempts(ip);
+    const token = signAdminToken();
+    res.json({
+      token,
+      schedule: buildApiResponse(true),
+    });
+  });
+
+  app.post('/api/admin/logout', (req: Request, res: Response) => {
+    const check = verifyAdminToken(extractBearerToken(req));
+    if (check.valid && check.jti) {
+      revokedTokenIds.add(check.jti);
+    }
+    res.json({ ok: true });
+  });
+
+  // Public read-only calendar feed for Google Calendar subscriptions
   app.get('/api/calendar.ics', (req: Request, res: Response) => {
     const cohortParam = String(req.query.cohort ?? 'all').trim();
     const categoryParam = String(req.query.category ?? 'all').trim();
@@ -280,7 +569,8 @@ async function startServer() {
     res.send(ics);
   });
 
-  app.post('/api/sync/master-csv', (req: Request, res: Response) => {
+  // Protected admin-only routes (401 without valid Bearer token)
+  app.post('/api/sync/master-csv', requireAdmin, (req: Request, res: Response) => {
     const csvText = typeof req.body?.csvText === 'string' ? req.body.csvText : '';
     const label =
       typeof req.body?.label === 'string' && req.body.label.trim()
@@ -309,10 +599,10 @@ async function startServer() {
     const now = new Date().toISOString();
 
     state = {
+      ...state,
       sequence: nextSeq,
       lastSyncedAt: now,
       sourceLabel: label,
-      sourceConfig: state.sourceConfig,
       schedule: parsed,
       logs: [
         {
@@ -331,10 +621,10 @@ async function startServer() {
       ].slice(0, 30),
     };
     saveState(state);
-    res.json(buildApiResponse());
+    res.json(buildApiResponse(true));
   });
 
-  app.post('/api/sync/sheet-url', async (req: Request, res: Response) => {
+  app.post('/api/sync/sheet-url', requireAdmin, async (req: Request, res: Response) => {
     const mode = req.body?.mode === 'per-cohort' ? 'per-cohort' : 'master';
 
     try {
@@ -362,6 +652,7 @@ async function startServer() {
         const now = new Date().toISOString();
 
         state = {
+          ...state,
           sequence: nextSeq,
           lastSyncedAt: now,
           sourceLabel: 'Google Sheets (Master Gedung L)',
@@ -388,11 +679,10 @@ async function startServer() {
           ].slice(0, 30),
         };
         saveState(state);
-        res.json(buildApiResponse());
+        res.json(buildApiResponse(true));
         return;
       }
 
-      // Per-cohort mode (4 separate sheets: 2026, 2025, 2024, 2023)
       const incoming = (req.body?.cohortUrls ?? {}) as Record<string, string>;
       const targetCohorts: ('2026' | '2025' | '2024' | '2023')[] = ['2026', '2025', '2024', '2023'];
       const cleanedUrls: Record<'2026' | '2025' | '2024' | '2023', string> = {
@@ -425,6 +715,7 @@ async function startServer() {
       const now = new Date().toISOString();
 
       state = {
+        ...state,
         sequence: nextSeq,
         lastSyncedAt: now,
         sourceLabel: `Google Sheets (${provided.map((c) => `Akt ${c}`).join(', ')})`,
@@ -451,14 +742,14 @@ async function startServer() {
         ].slice(0, 30),
       };
       saveState(state);
-      res.json(buildApiResponse());
+      res.json(buildApiResponse(true));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan tautan Google Sheets.';
       res.status(400).json({ error: msg });
     }
   });
 
-  app.post('/api/sync/reset', (_req: Request, res: Response) => {
+  app.post('/api/sync/reset', requireAdmin, (_req: Request, res: Response) => {
     const csv = loadOriginalCsv();
     const parsed = parseMasterScheduleCsv(csv);
     const changes = computeScheduleDiff(state.schedule.events, parsed.events);
@@ -469,19 +760,11 @@ async function startServer() {
     const now = new Date().toISOString();
 
     state = {
+      ...state,
       sequence: nextSeq,
       lastSyncedAt: now,
       sourceLabel: 'SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L (Berkas Asli)',
-      sourceConfig: {
-        mode: 'master',
-        masterUrl: '',
-        cohortUrls: {
-          '2026': '',
-          '2025': '',
-          '2024': '',
-          '2023': '',
-        },
-      },
+      sourceConfig: createEmptySourceConfig(),
       schedule: parsed,
       logs: [
         {
@@ -500,10 +783,9 @@ async function startServer() {
       ].slice(0, 30),
     };
     saveState(state);
-    res.json(buildApiResponse());
+    res.json(buildApiResponse(true));
   });
 
-  // Vite dev middleware or static dist serving
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

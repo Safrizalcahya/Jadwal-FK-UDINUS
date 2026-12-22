@@ -4,19 +4,27 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Lock,
+  LogOut,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Upload,
 } from 'lucide-react';
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { buildIcsCalendar, triggerIcsDownload } from '../lib/calendarUtils.ts';
 import {
+  fetchAdminStatus,
+  loginAdmin,
+  logoutAdmin,
   resetScheduleData,
+  setupAdminPassword,
   syncMasterCsv,
   syncSheetUrl,
 } from '../lib/scheduleClient.ts';
 import {
   COHORT_LIST,
+  type AdminStatus,
   type ScheduleApiResponse,
   type SheetSourceConfig,
 } from '../lib/scheduleTypes.ts';
@@ -41,6 +49,13 @@ function formatDateTime(iso: string): string {
 }
 
 export function SyncView({ data, onDataUpdated }: SyncViewProps) {
+  const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
+  const [checkingStatus, setCheckingStatus] = useState(true);
+
+  const [passwordInput, setPasswordInput] = useState('');
+  const [passwordConfirm, setPasswordConfirm] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
   const [mode, setMode] = useState<'master' | 'per-cohort'>(data.sourceConfig.mode);
   const [masterUrl, setMasterUrl] = useState(data.sourceConfig.masterUrl);
   const [cohortUrls, setCohortUrls] = useState<SheetSourceConfig['cohortUrls']>({
@@ -60,6 +75,25 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
   } | null>(null);
 
   const [copiedFeed, setCopiedFeed] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchAdminStatus().then((status) => {
+      if (active) {
+        setAdminStatus(status);
+        setCheckingStatus(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setMode(data.sourceConfig.mode);
+    setMasterUrl(data.sourceConfig.masterUrl);
+    setCohortUrls({ ...data.sourceConfig.cohortUrls });
+  }, [data.sourceConfig]);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
@@ -107,12 +141,91 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     triggerIcsDownload(ics, `jadwal-fk-udinus-${id}.ics`);
   };
 
+  const handleAdminSetup = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (passwordInput.length < 8) {
+      setFeedback({ type: 'error', message: 'Password admin minimal 8 karakter.' });
+      return;
+    }
+    if (passwordInput !== passwordConfirm) {
+      setFeedback({ type: 'error', message: 'Konfirmasi password tidak cocok.' });
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const next = await setupAdminPassword(passwordInput);
+      onDataUpdated(next);
+      setAdminStatus({
+        mode: 'server',
+        configured: true,
+        isSetupRequired: false,
+        authenticated: true,
+      });
+      setPasswordInput('');
+      setPasswordConfirm('');
+      setFeedback({
+        type: 'success',
+        message: 'Password pemilik berhasil diatur. Sekarang hanya Anda yang dapat mengubah jadwal.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal mengatur password admin.',
+      });
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (!passwordInput) {
+      setFeedback({ type: 'error', message: 'Masukkan password admin terlebih dahulu.' });
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const next = await loginAdmin(passwordInput);
+      onDataUpdated(next);
+      setAdminStatus((prev) =>
+        prev ? { ...prev, authenticated: true } : { mode: 'server', configured: true, isSetupRequired: false, authenticated: true }
+      );
+      setPasswordInput('');
+      setFeedback({
+        type: 'success',
+        message: 'Berhasil masuk sebagai pemilik/admin.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Password admin salah.',
+      });
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    await logoutAdmin();
+    setAdminStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    setMasterUrl('');
+    setCohortUrls({ '2026': '', '2025': '', '2024': '', '2023': '' });
+    setCsvText('');
+    setCsvLabel('');
+    setFeedback({
+      type: 'success',
+      message: 'Sesi admin ditutup. Portal kembali ke mode lihat saja.',
+    });
+  };
+
   const handleSheetSync = async (e: FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     setSyncingUrl(true);
     try {
-      const next = await syncSheetUrl(data, mode, masterUrl, cohortUrls);
+      const next = await syncSheetUrl(mode, masterUrl, cohortUrls);
       onDataUpdated(next);
       const latest = next.logs[0];
       setFeedback({
@@ -120,10 +233,11 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
         message: `Sinkronisasi berhasil. ${latest.totalEvents} agenda dimuat (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${next.sequence}.`,
       });
     } catch (err) {
-      setFeedback({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Terjadi kesalahan saat sinkronisasi.',
-      });
+      const msg = err instanceof Error ? err.message : 'Terjadi kesalahan saat sinkronisasi.';
+      if (msg.toLowerCase().includes('admin')) {
+        setAdminStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      }
+      setFeedback({ type: 'error', message: msg });
     } finally {
       setSyncingUrl(false);
     }
@@ -155,7 +269,6 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     setSyncingCsv(true);
     try {
       const next = await syncMasterCsv(
-        data,
         csvText,
         csvLabel.trim() || 'Unggah CSV Manual'
       );
@@ -168,10 +281,11 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
       setCsvText('');
       setCsvLabel('');
     } catch (err) {
-      setFeedback({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Gagal menerapkan CSV.',
-      });
+      const msg = err instanceof Error ? err.message : 'Gagal menerapkan CSV.';
+      if (msg.toLowerCase().includes('admin')) {
+        setAdminStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      }
+      setFeedback({ type: 'error', message: msg });
     } finally {
       setSyncingCsv(false);
     }
@@ -191,14 +305,17 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
         message: 'Jadwal berhasil dipulihkan ke berkas asli SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L.',
       });
     } catch (err) {
-      setFeedback({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Gagal memulihkan data.',
-      });
+      const msg = err instanceof Error ? err.message : 'Gagal memulihkan data.';
+      if (msg.toLowerCase().includes('admin')) {
+        setAdminStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      }
+      setFeedback({ type: 'error', message: msg });
     } finally {
       setResetting(false);
     }
   };
+
+  const isAuthenticatedAdmin = adminStatus?.mode === 'server' && adminStatus.authenticated;
 
   return (
     <div className="space-y-8">
@@ -208,18 +325,31 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
             Sinkronisasi Google Sheets & Calendar
           </h1>
           <p className="text-sm text-slate-600 max-w-2xl">
-            Hubungkan 1 tautan master Gedung L atau 4 tautan sheet per angkatan (2026, 2025, 2024, 2023). Setiap perubahan akan otomatis menaikkan revisi feed <span className="font-mono">.ics</span> untuk Google Calendar mahasiswa.
+            Mahasiswa, dosen, dan staff dapat melihat jadwal serta berlangganan feed kalender{' '}
+            <span className="font-mono">.ics</span> secara langsung. Pengubahan data jadwal hanya dibuka untuk pemilik/admin.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowResetConfirm(true)}
-          className="self-start lg:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer"
-        >
-          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>Pulihkan Data Asli</span>
-        </button>
+        {isAuthenticatedAdmin && (
+          <div className="flex items-center gap-2 self-start lg:self-auto">
+            <button
+              type="button"
+              onClick={() => setShowResetConfirm(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Pulihkan Data Asli</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleAdminLogout}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Kunci Sesi Admin</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {feedback && (
@@ -240,7 +370,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
         </div>
       )}
 
-      {/* Section 1: Google Calendar Feed URLs */}
+      {/* Section 1: Public Read-Only Google Calendar Feed URLs */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -248,7 +378,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
               01. Link Langganan Google Calendar Mahasiswa
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Mahasiswa cukup menambahkan URL ini sekali di Google Calendar (Kalender lain → Dari URL).
+              Akses lihat saja untuk mahasiswa, dosen, dan staff. Tambahkan URL ini sekali di Google Calendar (Kalender lain → Dari URL).
             </p>
           </div>
           <div className="text-xs text-slate-600 tabular-nums">
@@ -319,7 +449,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
 
         <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
           <span>
-            Tips: Di Google Calendar desktop, klik ikon <strong>+</strong> di samping <em>Kalender lain</em> → <strong>Dari URL</strong>.
+            Di Google Calendar desktop, klik ikon <strong>+</strong> di samping <em>Kalender lain</em> → <strong>Dari URL</strong>.
           </span>
           <a
             href="https://calendar.google.com/calendar/u/0/r/settings/addbyurl"
@@ -333,173 +463,285 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
         </div>
       </section>
 
-      {/* Section 2: Google Sheets Sync + Manual CSV Upload */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-        <form
-          onSubmit={handleSheetSync}
-          className="bg-white border border-slate-200 rounded-lg p-6 space-y-5"
-        >
-          <div className="space-y-1">
+      {/* Section 2: Owner-Only Schedule Management */}
+      {checkingStatus ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-6 text-xs text-slate-500">
+          Memeriksa status akses pengelola...
+        </div>
+      ) : adminStatus?.mode === 'static' ? (
+        <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-col sm:flex-row sm:items-start gap-4">
+          <ShieldCheck className="w-5 h-5 text-[#0B3B6E] shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-1.5">
             <h2 className="text-base font-bold text-slate-900">
-              02. Tarik Data dari Google Sheets
+              02. Mode Lihat Saja Aktif (Terproteksi)
             </h2>
-            <p className="text-xs text-slate-500">
-              Pastikan sheet dibagikan publik (<em>Siapa saja memiliki tautan dapat melihat</em>) atau <em>Publikasikan ke web → CSV</em>.
+            <p className="text-sm text-slate-600 leading-relaxed max-w-2xl">
+              Situs publik ini berjalan dalam mode <strong>hanya baca (read-only)</strong> sehingga mahasiswa, dosen, dan staff tidak dapat mengubah, menghapus, atau mengunggah ulang jadwal. Tidak ada kunci rahasia atau kredensial yang disimpan di sisi browser.
+            </p>
+            <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
+              Untuk memperbarui jadwal di Netlify, cukup perbarui berkas CSV sumber di repositori GitHub milik Anda lalu push — situs akan terpublikasi ulang secara otomatis.
             </p>
           </div>
-
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
-            <button
-              type="button"
-              onClick={() => setMode('master')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                mode === 'master'
-                  ? 'bg-white text-[#0B3B6E] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              1 Link Master Gedung L
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('per-cohort')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                mode === 'per-cohort'
-                  ? 'bg-white text-[#0B3B6E] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              4 Sheet per Angkatan
-            </button>
-          </div>
-
-          {mode === 'master' ? (
-            <div className="space-y-2">
-              <label
-                htmlFor="master-sheet-url"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Tautan Google Sheets Master (Semua Angkatan)
-              </label>
-              <input
-                id="master-sheet-url"
-                type="url"
-                value={masterUrl}
-                onChange={(e) => setMasterUrl(e.target.value)}
-                placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=0"
-                className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
-              />
-              <p className="text-[11px] text-slate-500">
-                Sistem otomatis mengonversi tautan berbagi atau pubhtml menjadi ekspor CSV.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {(['2026', '2025', '2024', '2023'] as const).map((year) => (
-                <div key={year} className="space-y-1">
-                  <label
-                    htmlFor={`sheet-url-${year}`}
-                    className="block text-xs font-semibold text-slate-700"
-                  >
-                    Sheet Angkatan {year}
-                  </label>
-                  <input
-                    id={`sheet-url-${year}`}
-                    type="url"
-                    value={cohortUrls[year]}
-                    onChange={(e) =>
-                      setCohortUrls((prev) => ({ ...prev, [year]: e.target.value }))
-                    }
-                    placeholder={`https://docs.google.com/spreadsheets/d/.../edit#gid=...`}
-                    className="w-full h-9 px-3 rounded-md border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
-                  />
-                </div>
-              ))}
-              <p className="text-[11px] text-slate-500">
-                Mendukung format kolom <span className="font-mono">Tanggal, Jam, Kegiatan, Ruang</span> atau format master 8 kolom.
-              </p>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={syncingUrl}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncingUrl ? 'animate-spin' : ''}`} />
-            <span>{syncingUrl ? 'Menyinkronkan...' : 'Sinkronkan dari Google Sheets'}</span>
-          </button>
-        </form>
-
-        <form
-          onSubmit={handleManualCsvSync}
-          className="bg-white border border-slate-200 rounded-lg p-6 space-y-5"
-        >
-          <div className="space-y-1">
-            <h2 className="text-base font-bold text-slate-900">
-              03. Unggah atau Tempel CSV Manual
-            </h2>
-            <p className="text-xs text-slate-500">
-              Cocok untuk memperbarui jadwal secara cepat dari ekspor Excel / Google Sheets (format Gedung L).
-            </p>
-          </div>
-
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer">
-                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Pilih Berkas CSV</span>
-                <input
-                  type="file"
-                  accept=".csv,text/csv,text/plain"
-                  onChange={handleFileChange}
-                  className="hidden"
-                />
-              </label>
-              {csvLabel && (
-                <span className="text-xs text-slate-600 truncate max-w-[220px]">
-                  {csvLabel}
-                </span>
-              )}
-            </div>
-
+        </section>
+      ) : !isAuthenticatedAdmin ? (
+        <section className="bg-white border border-slate-200 rounded-lg p-6 max-w-lg space-y-4">
+          <div className="flex items-start gap-3">
+            <Lock className="w-5 h-5 text-[#0B3B6E] shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1">
-              <label
-                htmlFor="manual-csv-textarea"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Atau tempel isi CSV langsung
-              </label>
-              <textarea
-                id="manual-csv-textarea"
-                rows={5}
-                value={csvText}
-                onChange={(e) => setCsvText(e.target.value)}
-                placeholder="Minggu 1 / Minggu 7,,KBE SUSULAN_mgg1/ Angkatan 2026,..."
-                className="w-full p-3 rounded-md border border-slate-300 bg-white font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
-              />
+              <h2 className="text-base font-bold text-slate-900">
+                {adminStatus?.isSetupRequired
+                  ? '02. Buat Password Pemilik (Pengaturan Awal)'
+                  : '02. Panel Pemilik / Admin (Terkunci)'}
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {adminStatus?.isSetupRequired
+                  ? 'Belum ada password admin yang diatur. Buat password pemilik sekali di sini agar hanya Anda yang dapat menyinkronkan atau mengubah jadwal.'
+                  : 'Hanya pemilik aplikasi yang dapat menarik pembaruan Google Sheets, mengunggah CSV, atau memulihkan jadwal. Pengunjung lain tetap dapat melihat jadwal dan berlangganan kalender.'}
+              </p>
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={syncingCsv}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-900 text-xs font-semibold transition-colors cursor-pointer"
+          {adminStatus?.isSetupRequired ? (
+            <form onSubmit={handleAdminSetup} className="space-y-3 pt-1">
+              <div>
+                <label
+                  htmlFor="admin-setup-pass"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Password Admin Baru (minimal 8 karakter)
+                </label>
+                <input
+                  id="admin-setup-pass"
+                  type="password"
+                  autoComplete="new-password"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="admin-setup-confirm"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Ulangi Password Admin
+                </label>
+                <input
+                  id="admin-setup-confirm"
+                  type="password"
+                  autoComplete="new-password"
+                  value={passwordConfirm}
+                  onChange={(e) => setPasswordConfirm(e.target.value)}
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{authBusy ? 'Menyimpan...' : 'Simpan & Kunci Akses Admin'}</span>
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleAdminLogin} className="space-y-3 pt-1">
+              <div>
+                <label
+                  htmlFor="admin-login-pass"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Password Pemilik / Admin
+                </label>
+                <input
+                  id="admin-login-pass"
+                  type="password"
+                  autoComplete="current-password"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="Masukkan password admin"
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{authBusy ? 'Memverifikasi...' : 'Masuk sebagai Admin'}</span>
+              </button>
+            </form>
+          )}
+        </section>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          <form
+            onSubmit={handleSheetSync}
+            className="bg-white border border-slate-200 rounded-lg p-6 space-y-5"
           >
-            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{syncingCsv ? 'Memproses...' : 'Terapkan Perubahan CSV'}</span>
-          </button>
-        </form>
-      </div>
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-slate-900">
+                02. Tarik Data dari Google Sheets
+              </h2>
+              <p className="text-xs text-slate-500">
+                Khusus admin. Pastikan sheet dibagikan publik (<em>Siapa saja memiliki tautan dapat melihat</em>) atau <em>Publikasikan ke web → CSV</em>.
+              </p>
+            </div>
 
-      {/* Section 3: Change History & Diff Log */}
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+              <button
+                type="button"
+                onClick={() => setMode('master')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                  mode === 'master'
+                    ? 'bg-white text-[#0B3B6E] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                1 Link Master Gedung L
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('per-cohort')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                  mode === 'per-cohort'
+                    ? 'bg-white text-[#0B3B6E] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                4 Sheet per Angkatan
+              </button>
+            </div>
+
+            {mode === 'master' ? (
+              <div className="space-y-2">
+                <label
+                  htmlFor="master-sheet-url"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Tautan Google Sheets Master (Semua Angkatan)
+                </label>
+                <input
+                  id="master-sheet-url"
+                  type="url"
+                  value={masterUrl}
+                  onChange={(e) => setMasterUrl(e.target.value)}
+                  placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=0"
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Tautan spreadsheet disimpan di server dan tidak ditampilkan ke pengunjung umum.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {(['2026', '2025', '2024', '2023'] as const).map((year) => (
+                  <div key={year} className="space-y-1">
+                    <label
+                      htmlFor={`sheet-url-${year}`}
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Sheet Angkatan {year}
+                    </label>
+                    <input
+                      id={`sheet-url-${year}`}
+                      type="url"
+                      value={cohortUrls[year]}
+                      onChange={(e) =>
+                        setCohortUrls((prev) => ({ ...prev, [year]: e.target.value }))
+                      }
+                      placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=..."
+                      className="w-full h-9 px-3 rounded-md border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                    />
+                  </div>
+                ))}
+                <p className="text-[11px] text-slate-500">
+                  Mendukung format kolom <span className="font-mono">Tanggal, Jam, Kegiatan, Ruang</span> atau format master 8 kolom.
+                </p>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={syncingUrl}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingUrl ? 'animate-spin' : ''}`} />
+              <span>{syncingUrl ? 'Menyinkronkan...' : 'Sinkronkan dari Google Sheets'}</span>
+            </button>
+          </form>
+
+          <form
+            onSubmit={handleManualCsvSync}
+            className="bg-white border border-slate-200 rounded-lg p-6 space-y-5"
+          >
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-slate-900">
+                03. Unggah atau Tempel CSV Manual
+              </h2>
+              <p className="text-xs text-slate-500">
+                Khusus admin. Cocok untuk memperbarui jadwal dari ekspor Excel / Google Sheets (format Gedung L).
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Pilih Berkas CSV</span>
+                  <input
+                    type="file"
+                    accept=".csv,text/csv,text/plain"
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </label>
+                {csvLabel && (
+                  <span className="text-xs text-slate-600 truncate max-w-[220px]">
+                    {csvLabel}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="manual-csv-textarea"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Atau tempel isi CSV langsung
+                </label>
+                <textarea
+                  id="manual-csv-textarea"
+                  rows={5}
+                  value={csvText}
+                  onChange={(e) => setCsvText(e.target.value)}
+                  placeholder="Minggu 1 / Minggu 7,,KBE SUSULAN_mgg1/ Angkatan 2026,..."
+                  className="w-full p-3 rounded-md border border-slate-300 bg-white font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={syncingCsv}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-900 text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{syncingCsv ? 'Memproses...' : 'Terapkan Perubahan CSV'}</span>
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Section 3: Public Read-Only Change History */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
           <h2 className="text-base font-bold text-slate-900">
-            04. Riwayat Sinkronisasi & Perubahan
+            03. Riwayat Sinkronisasi & Perubahan
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Setiap perubahan yang terdeteksi dibandingkan terhadap versi sebelumnya dan otomatis memicu pembaruan revisi feed Google Calendar.
+            Catatan pembaruan jadwal agar mahasiswa, dosen, dan staff mengetahui revisi terbaru.
           </p>
         </div>
 
@@ -568,7 +810,6 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
         </div>
       </section>
 
-      {/* Custom confirmation dialog for reset (never window.confirm) */}
       {showResetConfirm && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"

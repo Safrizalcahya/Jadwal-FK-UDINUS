@@ -209,3 +209,11 @@ export interface ScheduleApiResponse {
   schedule: ParsedSchedule;
   logs: SyncLogEntry[];
 }
+
+export interface AdminStatus {
+  mode: 'server' | 'static';
+  configured: boolean;
+  isSetupRequired: boolean;
+  authenticated: boolean;
+}
+
