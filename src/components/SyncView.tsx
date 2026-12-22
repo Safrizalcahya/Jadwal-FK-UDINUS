@@ -18,9 +18,12 @@ import {
   loginAdmin,
   logoutAdmin,
   resetScheduleData,
+  revokeWebhookSecret,
+  rotateWebhookSecret,
   setupAdminPassword,
   syncMasterCsv,
   syncSheetUrl,
+  updateAutoSyncConfig,
 } from '../lib/scheduleClient.ts';
 import {
   COHORT_LIST,
@@ -67,6 +70,9 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
   const [csvLabel, setCsvLabel] = useState('');
   const [syncingUrl, setSyncingUrl] = useState(false);
   const [syncingCsv, setSyncingCsv] = useState(false);
+  const [savingAutoSync, setSavingAutoSync] = useState(false);
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [copiedScript, setCopiedScript] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
 
@@ -322,6 +328,93 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
       setFeedback({ type: 'error', message: msg });
     } finally {
       setResetting(false);
+    }
+  };
+
+  const handleSaveAutoSync = async (enabled: boolean, intervalSeconds: number) => {
+    setSavingAutoSync(true);
+    setFeedback(null);
+    try {
+      const next = await updateAutoSyncConfig(enabled, intervalSeconds);
+      onDataUpdated(next);
+      setFeedback({
+        type: 'success',
+        message: enabled
+          ? `Sinkronisasi otomatis aktif (cek perubahan setiap ${intervalSeconds >= 60 ? `${intervalSeconds / 60} menit` : `${intervalSeconds} detik`}).`
+          : 'Sinkronisasi otomatis dinonaktifkan.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan pengaturan otomatis.';
+      if (msg.toLowerCase().includes('admin')) {
+        setAdminStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      }
+      setFeedback({ type: 'error', message: msg });
+    } finally {
+      setSavingAutoSync(false);
+    }
+  };
+
+  const handleRotateWebhook = async () => {
+    setWebhookBusy(true);
+    setFeedback(null);
+    try {
+      const next = await rotateWebhookSecret();
+      onDataUpdated(next);
+      setFeedback({
+        type: 'success',
+        message: 'Kode webhook baru berhasil dibuat. Salin skrip Google Apps Script di bawah ke spreadsheet Anda.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat kode webhook.';
+      setFeedback({ type: 'error', message: msg });
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
+  const handleRevokeWebhook = async () => {
+    setWebhookBusy(true);
+    setFeedback(null);
+    try {
+      const next = await revokeWebhookSecret();
+      onDataUpdated(next);
+      setFeedback({
+        type: 'success',
+        message: 'Webhook sinkronisasi instan telah dinonaktifkan.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menonaktifkan webhook.';
+      setFeedback({ type: 'error', message: msg });
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
+  const autoSync = data.autoSync ?? {
+    enabled: true,
+    intervalSeconds: 60,
+    hasSourceUrl: false,
+  };
+  const webhookUrl = `${origin}/api/sync/webhook`;
+  const appsScriptCode = autoSync.webhookSecret
+    ? `function onSpreadsheetChanged() {\n  var url = '${webhookUrl}';\n  var secret = '${autoSync.webhookSecret}';\n  UrlFetchApp.fetch(url, {\n    method: 'post',\n    muteHttpExceptions: true,\n    headers: { 'x-sync-secret': secret },\n  });\n}`
+    : '';
+
+  const handleCopyAppsScript = async () => {
+    if (!appsScriptCode) return;
+    try {
+      await navigator.clipboard.writeText(appsScriptCode);
+      setCopiedScript(true);
+      setTimeout(() => setCopiedScript(false), 2000);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = appsScriptCode;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedScript(true);
+      setTimeout(() => setCopiedScript(false), 2000);
     }
   };
 
@@ -790,6 +883,153 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
               <span>{syncingCsv ? 'Memproses...' : 'Terapkan Perubahan CSV'}</span>
             </button>
           </form>
+
+          {/* Section 4: Automatic Sync & Instant Google Sheets Webhook */}
+          <section className="lg:col-span-2 bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-slate-900">
+                  04. Sinkronisasi Otomatis &amp; Pemicu Langsung
+                </h2>
+                <p className="text-xs text-slate-600 max-w-2xl">
+                  Saat tautan Google Sheets tersimpan, server otomatis mengecek perubahan sesuai interval dan langsung memperbarui tampilan semua pengguna yang sedang membuka website tanpa perlu muat ulang halaman.
+                </p>
+              </div>
+              {autoSync.lastCheckedAt && (
+                <div className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                  Terakhir diperiksa: <strong className="text-slate-800">{formatDateTime(autoSync.lastCheckedAt)}</strong>
+                </div>
+              )}
+            </div>
+
+            {autoSync.lastError && (
+              <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-md border border-red-200 bg-red-50 text-xs text-red-900">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>Pemeriksaan otomatis terakhir gagal: {autoSync.lastError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-1 border-t border-slate-100">
+              {/* Auto-poll settings */}
+              <div className="space-y-3 pt-4">
+                <div className="text-xs font-bold text-slate-800">
+                  A. Cek Perubahan Otomatis (Server)
+                </div>
+                <label className="flex items-center gap-2.5 text-xs text-slate-800 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoSync.enabled}
+                    disabled={savingAutoSync}
+                    onChange={(e) =>
+                      handleSaveAutoSync(e.target.checked, autoSync.intervalSeconds)
+                    }
+                    className="w-4 h-4 rounded border-slate-300 accent-[#0B3B6E]"
+                  />
+                  <span>Aktifkan pengecekan otomatis dari Google Sheets</span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <label
+                    htmlFor="auto-sync-interval"
+                    className="text-xs font-medium text-slate-600"
+                  >
+                    Interval pengecekan:
+                  </label>
+                  <select
+                    id="auto-sync-interval"
+                    value={autoSync.intervalSeconds}
+                    disabled={savingAutoSync}
+                    onChange={(e) =>
+                      handleSaveAutoSync(autoSync.enabled, Number(e.target.value))
+                    }
+                    className="h-9 px-3 rounded-md border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                  >
+                    <option value={30}>Setiap 30 detik</option>
+                    <option value={60}>Setiap 1 menit</option>
+                    <option value={180}>Setiap 3 menit</option>
+                    <option value={300}>Setiap 5 menit</option>
+                    <option value={900}>Setiap 15 menit</option>
+                  </select>
+                </div>
+
+                {!autoSync.hasSourceUrl && (
+                  <p className="text-[11px] text-amber-800">
+                    Simpan minimal satu tautan Google Sheets di panel 02 terlebih dahulu agar sinkronisasi otomatis mulai berjalan.
+                  </p>
+                )}
+              </div>
+
+              {/* Instant Webhook via Google Apps Script */}
+              <div className="space-y-3 pt-4 md:border-l md:border-slate-100 md:pl-6">
+                <div className="text-xs font-bold text-slate-800">
+                  B. Sinkron Instan Saat Diedit (Google Apps Script)
+                </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Pasang kode pemicu berikut di <strong>Ekstensi → Apps Script</strong> pada spreadsheet Anda agar setiap kali sel diubah, Google langsung memberi tahu website dalam hitungan detik.
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={webhookBusy}
+                    onClick={handleRotateWebhook}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${webhookBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>
+                      {autoSync.webhookSecret
+                        ? 'Perbarui Kode Webhook'
+                        : 'Buat Kode Webhook Instan'}
+                    </span>
+                  </button>
+                  {autoSync.webhookSecret && (
+                    <button
+                      type="button"
+                      disabled={webhookBusy}
+                      onClick={handleRevokeWebhook}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      <span>Nonaktifkan</span>
+                    </button>
+                  )}
+                </div>
+
+                {autoSync.webhookSecret ? (
+                  <div className="space-y-2">
+                    <div className="relative">
+                      <pre className="p-3 rounded-md bg-slate-900 text-slate-100 font-mono text-[11px] leading-relaxed overflow-x-auto">
+                        <code>{appsScriptCode}</code>
+                      </pre>
+                      <button
+                        type="button"
+                        onClick={handleCopyAppsScript}
+                        className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[11px] font-medium text-white cursor-pointer"
+                      >
+                        {copiedScript ? (
+                          <>
+                            <Check className="w-3 h-3" aria-hidden="true" />
+                            <span>Disalin</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" aria-hidden="true" />
+                            <span>Salin</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Setelah menyimpan skrip, buka ikon <strong>Pemicu (Triggers)</strong> di Apps Script → tambahkan pemicu untuk fungsi <span className="font-mono">onSpreadsheetChanged</span> → pilih event <strong>Saat berubah (On change)</strong>. Kode webhook bersifat rahasia; jangan bagikan ke luar tim admin.
+                    </p>
+                  </div>
+                ) : autoSync.webhookConfigured ? (
+                  <p className="text-[11px] text-slate-600">
+                    Webhook aktif menggunakan kode rahasia server (<span className="font-mono">SYNC_WEBHOOK_SECRET</span>). Arahkan pemicu ke <span className="font-mono">{webhookUrl}</span> dengan header <span className="font-mono">x-sync-secret</span>.
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          </section>
         </div>
       )}
 
@@ -797,7 +1037,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
           <h2 className="text-base font-bold text-slate-900">
-            03. Riwayat Sinkronisasi & Perubahan
+            Riwayat Sinkronisasi &amp; Perubahan
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Catatan pembaruan jadwal agar mahasiswa, dosen, dan staff mengetahui revisi terbaru.

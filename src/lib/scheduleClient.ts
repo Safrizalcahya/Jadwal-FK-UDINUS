@@ -9,9 +9,14 @@ const ORIGINAL_CSV_URL = '/assets/aistudio/SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L_8
 
 // Admin Bearer token is kept strictly in memory (never stored in localStorage or sessionStorage)
 let adminTokenInMemory: string | null = null;
+let serverApiAvailable = false;
 
 export function hasAdminToken(): boolean {
   return Boolean(adminTokenInMemory);
+}
+
+export function isServerApiAvailable(): boolean {
+  return serverApiAvailable;
 }
 
 function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -79,6 +84,7 @@ export async function loadScheduleData(): Promise<ScheduleApiResponse> {
       res.ok &&
       (res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')
     ) {
+      serverApiAvailable = true;
       return (await res.json()) as ScheduleApiResponse;
     }
     if (!isApiUnavailable(res)) {
@@ -91,6 +97,7 @@ export async function loadScheduleData(): Promise<ScheduleApiResponse> {
   }
 
   // Static host (e.g., Netlify): strictly read-only bundled schedule
+  serverApiAvailable = false;
   return buildInitialFromBundledCsv();
 }
 
@@ -235,6 +242,58 @@ export async function resetScheduleData(): Promise<ScheduleApiResponse> {
   if (!res.ok) {
     if (res.status === 401) adminTokenInMemory = null;
     throw new Error(json?.error || 'Gagal memulihkan data asli.');
+  }
+  return json as ScheduleApiResponse;
+}
+
+export async function updateAutoSyncConfig(
+  enabled: boolean,
+  intervalSeconds: number
+): Promise<ScheduleApiResponse> {
+  const res = await fetch('/api/sync/auto-config', {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ enabled, intervalSeconds }),
+  });
+  if (isApiUnavailable(res)) {
+    throw new Error('Mode lihat saja aktif. Pengaturan sinkronisasi otomatis hanya tersedia di server.');
+  }
+  const json = await res.json();
+  if (!res.ok) {
+    if (res.status === 401) adminTokenInMemory = null;
+    throw new Error(json?.error || 'Gagal menyimpan pengaturan sinkronisasi otomatis.');
+  }
+  return json as ScheduleApiResponse;
+}
+
+export async function rotateWebhookSecret(): Promise<ScheduleApiResponse> {
+  const res = await fetch('/api/sync/webhook-secret', {
+    method: 'POST',
+    headers: getAuthHeaders(),
+  });
+  if (isApiUnavailable(res)) {
+    throw new Error('Mode lihat saja aktif. Webhook hanya tersedia di server.');
+  }
+  const json = await res.json();
+  if (!res.ok) {
+    if (res.status === 401) adminTokenInMemory = null;
+    throw new Error(json?.error || 'Gagal membuat kode webhook.');
+  }
+  return json as ScheduleApiResponse;
+}
+
+export async function revokeWebhookSecret(): Promise<ScheduleApiResponse> {
+  const res = await fetch('/api/sync/webhook-secret', {
+    method: 'DELETE',
+    headers: getAuthHeaders(),
+  });
+  if (isApiUnavailable(res)) {
+    throw new Error('Mode lihat saja aktif. Webhook hanya tersedia di server.');
+  }
+  const json = await res.json();
+  if (!res.ok) {
+    if (res.status === 401) adminTokenInMemory = null;
+    throw new Error(json?.error || 'Gagal menonaktifkan webhook.');
   }
   return json as ScheduleApiResponse;
 }

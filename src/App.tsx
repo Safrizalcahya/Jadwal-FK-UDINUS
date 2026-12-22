@@ -1,5 +1,5 @@
-import { AlertCircle, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CalendarExportModal } from './components/CalendarExportModal.tsx';
 import { ConflictView } from './components/ConflictView.tsx';
 import { EventDetailDrawer } from './components/EventDetailDrawer.tsx';
@@ -9,7 +9,7 @@ import { RoomView } from './components/RoomView.tsx';
 import { ScheduleView } from './components/ScheduleView.tsx';
 import { SyncView } from './components/SyncView.tsx';
 import { TopBar, type AppTab } from './components/TopBar.tsx';
-import { loadScheduleData } from './lib/scheduleClient.ts';
+import { isServerApiAvailable, loadScheduleData } from './lib/scheduleClient.ts';
 import type {
   CohortId,
   ScheduleApiResponse,
@@ -26,27 +26,86 @@ export default function App() {
   const [selectedEvent, setSelectedEvent] = useState<ScheduleEvent | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportCohort, setExportCohort] = useState<string>('all');
+  const [liveUpdateNotice, setLiveUpdateNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSeqRef = useRef<number>(0);
 
-  const fetchSchedule = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const fetchSchedule = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const json = await loadScheduleData();
       setData(json);
+      lastSeqRef.current = json.sequence;
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Gagal memuat jadwal. Silakan coba lagi.'
-      );
+      if (!silent) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat jadwal. Silakan coba lagi.'
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    fetchSchedule();
+    fetchSchedule(false);
   }, [fetchSchedule]);
+
+  // Real-time live sync subscription when running against the Node.js server
+  useEffect(() => {
+    if (loading || !data || !isServerApiAvailable() || typeof EventSource === 'undefined') {
+      return;
+    }
+
+    const source = new EventSource('/api/schedule/stream');
+    source.addEventListener('schedule-updated', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          sequence?: number;
+          trigger?: string;
+        };
+        if (typeof payload.sequence === 'number' && payload.sequence !== lastSeqRef.current) {
+          void fetchSchedule(true);
+          if (payload.trigger === 'auto-poll' || payload.trigger === 'webhook') {
+            setLiveUpdateNotice(
+              `Jadwal diperbarui otomatis dari Google Sheets (Revisi #${payload.sequence}).`
+            );
+            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+            noticeTimerRef.current = setTimeout(() => setLiveUpdateNotice(null), 6000);
+          }
+        }
+      } catch {
+        void fetchSchedule(true);
+      }
+    });
+
+    source.addEventListener('hello', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as { sequence?: number };
+        if (typeof payload.sequence === 'number' && payload.sequence > lastSeqRef.current) {
+          void fetchSchedule(true);
+        }
+      } catch {
+        // Ignore malformed hello frame
+      }
+    });
+
+    return () => {
+      source.close();
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+    // Only establish/teardown once initial load succeeds
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading]);
 
   const handleOpenExport = (cohort?: string) => {
     setExportCohort(cohort ?? selectedCohort);
@@ -62,6 +121,26 @@ export default function App() {
       />
 
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        {liveUpdateNotice && (
+          <div
+            role="status"
+            className="mb-5 flex items-center justify-between gap-3 px-4 py-2.5 rounded-md border border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-900"
+          >
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+              <span>{liveUpdateNotice}</span>
+            </div>
+            <button
+              type="button"
+              aria-label="Tutup pemberitahuan"
+              onClick={() => setLiveUpdateNotice(null)}
+              className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {loading ? (
           <div className="space-y-6 animate-pulse" aria-label="Memuat jadwal">
             <div className="space-y-2">
@@ -101,7 +180,7 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={fetchSchedule}
+              onClick={() => fetchSchedule(false)}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] text-white text-xs font-semibold cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />

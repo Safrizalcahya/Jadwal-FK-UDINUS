@@ -186,7 +186,7 @@ export interface DiffChange {
 export interface SyncLogEntry {
   id: string;
   timestamp: string;
-  sourceType: 'original' | 'master-url' | 'sheets-4' | 'manual-csv' | 'reset';
+  sourceType: 'original' | 'master-url' | 'sheets-4' | 'manual-csv' | 'auto-poll' | 'webhook' | 'reset';
   sourceLabel: string;
   sequence: number;
   addedCount: number;
@@ -202,11 +202,22 @@ export interface SheetSourceConfig {
   cohortUrls: Record<'2026' | '2025' | '2024' | '2023', string>;
 }
 
+export interface AutoSyncStatus {
+  enabled: boolean;
+  intervalSeconds: number;
+  hasSourceUrl: boolean;
+  lastCheckedAt?: string;
+  lastError?: string | null;
+  webhookConfigured?: boolean;
+  webhookSecret?: string;
+}
+
 export interface ScheduleApiResponse {
   sequence: number;
   lastSyncedAt: string;
   sourceLabel: string;
   sourceConfig: SheetSourceConfig;
+  autoSync?: AutoSyncStatus;
   schedule: ParsedSchedule;
   logs: SyncLogEntry[];
 }

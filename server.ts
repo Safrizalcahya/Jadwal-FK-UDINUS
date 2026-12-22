@@ -15,6 +15,7 @@ import {
 import {
   COHORT_MAP,
   type AdminStatus,
+  type AutoSyncStatus,
   type CohortId,
   type ParsedSchedule,
   type ScheduleApiResponse,
@@ -161,11 +162,23 @@ function extractBearerToken(req: Request): string | null {
   return auth.slice(7).trim() || null;
 }
 
+const ALLOWED_SYNC_INTERVALS = [30, 60, 180, 300, 900] as const;
+
+interface PersistedAutoSyncConfig {
+  enabled: boolean;
+  intervalSeconds: number;
+  lastCheckedAt?: string;
+  lastError?: string | null;
+  lastContentHash?: string;
+  webhookSecret?: string;
+}
+
 interface PersistedState {
   sequence: number;
   lastSyncedAt: string;
   sourceLabel: string;
   sourceConfig: SheetSourceConfig;
+  autoSync?: PersistedAutoSyncConfig;
   schedule: ParsedSchedule;
   logs: SyncLogEntry[];
   adminPasswordHash?: string;
@@ -173,6 +186,29 @@ interface PersistedState {
 
 function getEnvAdminPassword(): string {
   return (process.env.ADMIN_PASSWORD ?? '').trim();
+}
+
+function getEnvWebhookSecret(): string {
+  const secret = (process.env.SYNC_WEBHOOK_SECRET ?? '').trim();
+  return secret.length >= 16 ? secret : '';
+}
+
+function hasConfiguredSheetSource(config: SheetSourceConfig): boolean {
+  if (config.mode === 'master') {
+    return config.masterUrl.trim().length > 0;
+  }
+  return (['2026', '2025', '2024', '2023'] as const).some(
+    (c) => (config.cohortUrls[c] ?? '').trim().length > 0
+  );
+}
+
+function normalizeIntervalSeconds(value: unknown): number {
+  const num = Number(value);
+  return (ALLOWED_SYNC_INTERVALS as readonly number[]).includes(num) ? num : 60;
+}
+
+function sha256Hex(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf-8').digest('hex');
 }
 
 function loadOriginalCsv(): string {
@@ -204,6 +240,11 @@ function createInitialState(): PersistedState {
     lastSyncedAt: now,
     sourceLabel: 'SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L (Berkas Asli)',
     sourceConfig: createEmptySourceConfig(),
+    autoSync: {
+      enabled: true,
+      intervalSeconds: 60,
+      lastError: null,
+    },
     schedule,
     logs: [
       {
@@ -342,6 +383,8 @@ async function fetchGoogleSheetCsv(rawUrl: string): Promise<string> {
         redirect: 'manual',
         headers: {
           Accept: 'text/csv,text/plain;q=0.9,*/*;q=0.1',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
         },
       });
 
@@ -423,19 +466,350 @@ async function startServer() {
     next();
   };
 
+  // Ensure autoSync defaults exist for states created before auto-sync was added
+  if (!state.autoSync) {
+    state = {
+      ...state,
+      autoSync: { enabled: true, intervalSeconds: 60, lastError: null },
+    };
+  }
+  let runtimeLastCheckedAt = state.autoSync?.lastCheckedAt;
+  let runtimeLastError: string | null = state.autoSync?.lastError ?? null;
+  let isSyncInFlight = false;
+  let pollTimer: NodeJS.Timeout | null = null;
+
+  // Connected Server-Sent Events (SSE) clients for instant browser refresh
+  const sseClients = new Set<Response>();
+  const MAX_SSE_CLIENTS = 200;
+
+  const broadcastScheduleUpdate = (trigger: string) => {
+    const payload = JSON.stringify({
+      sequence: state.sequence,
+      lastSyncedAt: state.lastSyncedAt,
+      sourceLabel: state.sourceLabel,
+      trigger,
+    });
+    for (const client of sseClients) {
+      try {
+        client.write(`event: schedule-updated\ndata: ${payload}\n\n`);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  // Heartbeat keeps SSE connections alive through reverse proxies
+  const heartbeatTimer = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(': ping\n\n');
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, 25000);
+  heartbeatTimer.unref?.();
+
+  const buildAutoSyncStatus = (includePrivateConfig: boolean): AutoSyncStatus => {
+    const cfg = state.autoSync ?? { enabled: true, intervalSeconds: 60 };
+    const envWebhookSet = getEnvWebhookSecret().length > 0;
+    const storedSecret = cfg.webhookSecret ?? '';
+    return {
+      enabled: Boolean(cfg.enabled),
+      intervalSeconds: normalizeIntervalSeconds(cfg.intervalSeconds),
+      hasSourceUrl: hasConfiguredSheetSource(state.sourceConfig),
+      lastCheckedAt: runtimeLastCheckedAt,
+      ...(includePrivateConfig
+        ? {
+            lastError: runtimeLastError,
+            webhookConfigured: envWebhookSet || Boolean(storedSecret),
+            // Only return stored generated secret to authenticated admin; never echo env secret
+            webhookSecret: storedSecret || undefined,
+          }
+        : {}),
+    };
+  };
+
   const buildApiResponse = (includePrivateConfig: boolean): ScheduleApiResponse => ({
     sequence: state.sequence,
     lastSyncedAt: state.lastSyncedAt,
     sourceLabel: state.sourceLabel,
     sourceConfig: includePrivateConfig ? state.sourceConfig : createEmptySourceConfig(),
+    autoSync: buildAutoSyncStatus(includePrivateConfig),
     schedule: state.schedule,
     logs: state.logs.slice(0, 20),
   });
+
+  const performSheetSync = async (
+    trigger: 'manual' | 'auto-poll' | 'webhook',
+    sourceOverride?: SheetSourceConfig
+  ): Promise<{ changed: boolean; skipped?: boolean; error?: string }> => {
+    const targetConfig = sourceOverride ?? state.sourceConfig;
+    if (!hasConfiguredSheetSource(targetConfig)) {
+      return { changed: false, skipped: true };
+    }
+    if (isSyncInFlight) {
+      return { changed: false, skipped: true };
+    }
+
+    isSyncInFlight = true;
+    const checkedAt = new Date().toISOString();
+    try {
+      let nextParsed: ParsedSchedule;
+      let contentHash: string;
+      let nextSourceLabel: string;
+      let logSourceType: SyncLogEntry['sourceType'];
+      let logSourceLabel: string;
+
+      if (targetConfig.mode === 'master') {
+        const masterUrl = targetConfig.masterUrl.trim();
+        if (!masterUrl) {
+          return { changed: false, skipped: true };
+        }
+        const csvText = await fetchGoogleSheetCsv(masterUrl);
+        contentHash = sha256Hex(`master\n${csvText}`);
+        runtimeLastCheckedAt = checkedAt;
+
+        if (trigger !== 'manual' && state.autoSync?.lastContentHash === contentHash) {
+          if (runtimeLastError !== null) {
+            runtimeLastError = null;
+            state = {
+              ...state,
+              autoSync: {
+                ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+                lastCheckedAt: checkedAt,
+                lastError: null,
+              },
+            };
+            saveState(state);
+          }
+          return { changed: false };
+        }
+
+        const parsed = parseMasterScheduleCsv(csvText);
+        if (parsed.events.length === 0) {
+          throw new Error(
+            'Data CSV berhasil diunduh, namun tidak ada jadwal yang cocok dengan format kolom Gedung L.'
+          );
+        }
+        nextParsed = parsed;
+        nextSourceLabel = 'Google Sheets (Master Gedung L)';
+        logSourceType =
+          trigger === 'webhook'
+            ? 'webhook'
+            : trigger === 'auto-poll'
+            ? 'auto-poll'
+            : 'master-url';
+        logSourceLabel =
+          trigger === 'webhook'
+            ? 'Sinkronisasi Langsung (Webhook)'
+            : trigger === 'auto-poll'
+            ? 'Sinkronisasi Otomatis (Master)'
+            : 'Google Sheets Master';
+      } else {
+        const targetCohorts: ('2026' | '2025' | '2024' | '2023')[] = [
+          '2026',
+          '2025',
+          '2024',
+          '2023',
+        ];
+        const cleanedUrls: Record<'2026' | '2025' | '2024' | '2023', string> = {
+          '2026': String(targetConfig.cohortUrls['2026'] ?? '').trim(),
+          '2025': String(targetConfig.cohortUrls['2025'] ?? '').trim(),
+          '2024': String(targetConfig.cohortUrls['2024'] ?? '').trim(),
+          '2023': String(targetConfig.cohortUrls['2023'] ?? '').trim(),
+        };
+        const provided = targetCohorts.filter((c) => cleanedUrls[c].length > 0);
+        if (provided.length === 0) {
+          return { changed: false, skipped: true };
+        }
+
+        const overrides: Partial<Record<CohortId, ScheduleEvent[]>> = {};
+        const hashParts: string[] = ['per-cohort'];
+        for (const c of provided) {
+          const csvText = await fetchGoogleSheetCsv(cleanedUrls[c]);
+          hashParts.push(`${c}:${csvText}`);
+          overrides[c] = parseSingleCohortCsv(csvText, c);
+        }
+        contentHash = sha256Hex(hashParts.join('\n---\n'));
+        runtimeLastCheckedAt = checkedAt;
+
+        if (trigger !== 'manual' && state.autoSync?.lastContentHash === contentHash) {
+          if (runtimeLastError !== null) {
+            runtimeLastError = null;
+            state = {
+              ...state,
+              autoSync: {
+                ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+                lastCheckedAt: checkedAt,
+                lastError: null,
+              },
+            };
+            saveState(state);
+          }
+          return { changed: false };
+        }
+
+        nextParsed = mergeCohortEventsIntoSchedule(state.schedule, overrides);
+        nextSourceLabel = `Google Sheets (${provided.map((c) => `Akt ${c}`).join(', ')})`;
+        logSourceType =
+          trigger === 'webhook'
+            ? 'webhook'
+            : trigger === 'auto-poll'
+            ? 'auto-poll'
+            : 'sheets-4';
+        logSourceLabel =
+          trigger === 'webhook'
+            ? `Sinkronisasi Langsung (${provided.join(', ')})`
+            : trigger === 'auto-poll'
+            ? `Sinkronisasi Otomatis (${provided.join(', ')})`
+            : `4 Sheet Angkatan (${provided.join(', ')})`;
+      }
+
+      const changes = computeScheduleDiff(state.schedule.events, nextParsed.events);
+      const addedCount = changes.filter((c) => c.kind === 'added').length;
+      const modifiedCount = changes.filter((c) => c.kind === 'modified').length;
+      const removedCount = changes.filter((c) => c.kind === 'removed').length;
+      const hasChanges = changes.length > 0;
+      const nextSeq = hasChanges ? state.sequence + 1 : state.sequence;
+      runtimeLastError = null;
+
+      if (trigger !== 'manual' && !hasChanges) {
+        state = {
+          ...state,
+          autoSync: {
+            ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+            lastCheckedAt: checkedAt,
+            lastError: null,
+            lastContentHash: contentHash,
+          },
+        };
+        saveState(state);
+        return { changed: false };
+      }
+
+      state = {
+        ...state,
+        sequence: nextSeq,
+        lastSyncedAt: checkedAt,
+        sourceLabel: nextSourceLabel,
+        sourceConfig:
+          targetConfig.mode === 'master'
+            ? {
+                ...state.sourceConfig,
+                mode: 'master',
+                masterUrl: targetConfig.masterUrl.trim(),
+              }
+            : {
+                ...state.sourceConfig,
+                mode: 'per-cohort',
+                cohortUrls: {
+                  '2026': String(targetConfig.cohortUrls['2026'] ?? '').trim(),
+                  '2025': String(targetConfig.cohortUrls['2025'] ?? '').trim(),
+                  '2024': String(targetConfig.cohortUrls['2024'] ?? '').trim(),
+                  '2023': String(targetConfig.cohortUrls['2023'] ?? '').trim(),
+                },
+              },
+        autoSync: {
+          ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+          lastCheckedAt: checkedAt,
+          lastError: null,
+          lastContentHash: contentHash,
+        },
+        schedule: nextParsed,
+        logs: [
+          {
+            id: `${logSourceType}-${Date.now()}`,
+            timestamp: checkedAt,
+            sourceType: logSourceType,
+            sourceLabel: logSourceLabel,
+            sequence: nextSeq,
+            addedCount,
+            modifiedCount,
+            removedCount,
+            totalEvents: nextParsed.events.length,
+            changes: changes.slice(0, 50),
+          },
+          ...state.logs,
+        ].slice(0, 30),
+      };
+      saveState(state);
+
+      if (hasChanges || trigger === 'manual') {
+        broadcastScheduleUpdate(trigger);
+      }
+      return { changed: hasChanges };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan Google Sheets.';
+      runtimeLastCheckedAt = checkedAt;
+      if (runtimeLastError !== msg) {
+        runtimeLastError = msg;
+        state = {
+          ...state,
+          autoSync: {
+            ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+            lastCheckedAt: checkedAt,
+            lastError: msg,
+          },
+        };
+        saveState(state);
+      }
+      if (trigger === 'manual') {
+        throw err;
+      }
+      return { changed: false, error: msg };
+    } finally {
+      isSyncInFlight = false;
+    }
+  };
+
+  const restartAutoPollTimer = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    const cfg = state.autoSync;
+    if (!cfg?.enabled) return;
+    const intervalMs = normalizeIntervalSeconds(cfg.intervalSeconds) * 1000;
+    pollTimer = setInterval(() => {
+      if (hasConfiguredSheetSource(state.sourceConfig)) {
+        void performSheetSync('auto-poll');
+      }
+    }, intervalMs);
+    pollTimer.unref?.();
+  };
+
+  restartAutoPollTimer();
 
   // Public read-only schedule endpoint (safe for students, lecturers, staff)
   app.get('/api/schedule', (req: Request, res: Response) => {
     const authed = isAdminAuthenticated(req);
     res.json(buildApiResponse(authed));
+  });
+
+  // Public real-time Server-Sent Events stream so open browsers auto-refresh immediately
+  app.get('/api/schedule/stream', (req: Request, res: Response) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(503).json({ error: 'Terlalu banyak koneksi aktif.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    const initialPayload = JSON.stringify({
+      sequence: state.sequence,
+      lastSyncedAt: state.lastSyncedAt,
+      sourceLabel: state.sourceLabel,
+    });
+    res.write(`event: hello\ndata: ${initialPayload}\n\n`);
+
+    req.on('close', () => {
+      sseClients.delete(res);
+    });
   });
 
   // Admin auth status endpoint (never exposes password or hash)
@@ -660,6 +1034,7 @@ async function startServer() {
       ].slice(0, 30),
     };
     saveState(state);
+    broadcastScheduleUpdate('manual-csv');
     res.json(buildApiResponse(true));
   });
 
@@ -673,51 +1048,11 @@ async function startServer() {
           res.status(400).json({ error: 'Masukkan tautan Google Sheets master terlebih dahulu.' });
           return;
         }
-        const csvText = await fetchGoogleSheetCsv(masterUrl);
-        const parsed = parseMasterScheduleCsv(csvText);
-        if (parsed.events.length === 0) {
-          res.status(400).json({
-            error:
-              'Data CSV berhasil diunduh, namun tidak ada jadwal yang cocok dengan format kolom Gedung L.',
-          });
-          return;
-        }
-
-        const changes = computeScheduleDiff(state.schedule.events, parsed.events);
-        const addedCount = changes.filter((c) => c.kind === 'added').length;
-        const modifiedCount = changes.filter((c) => c.kind === 'modified').length;
-        const removedCount = changes.filter((c) => c.kind === 'removed').length;
-        const nextSeq = changes.length > 0 ? state.sequence + 1 : state.sequence;
-        const now = new Date().toISOString();
-
-        state = {
-          ...state,
-          sequence: nextSeq,
-          lastSyncedAt: now,
-          sourceLabel: 'Google Sheets (Master Gedung L)',
-          sourceConfig: {
-            ...state.sourceConfig,
-            mode: 'master',
-            masterUrl,
-          },
-          schedule: parsed,
-          logs: [
-            {
-              id: `gs-master-${Date.now()}`,
-              timestamp: now,
-              sourceType: 'master-url' as const,
-              sourceLabel: 'Google Sheets Master',
-              sequence: nextSeq,
-              addedCount,
-              modifiedCount,
-              removedCount,
-              totalEvents: parsed.events.length,
-              changes: changes.slice(0, 50),
-            },
-            ...state.logs,
-          ].slice(0, 30),
-        };
-        saveState(state);
+        await performSheetSync('manual', {
+          ...state.sourceConfig,
+          mode: 'master',
+          masterUrl,
+        });
         res.json(buildApiResponse(true));
         return;
       }
@@ -739,53 +1074,105 @@ async function startServer() {
         return;
       }
 
-      const overrides: Partial<Record<CohortId, ScheduleEvent[]>> = {};
-      for (const c of provided) {
-        const csvText = await fetchGoogleSheetCsv(cleanedUrls[c]);
-        overrides[c] = parseSingleCohortCsv(csvText, c);
-      }
-
-      const merged = mergeCohortEventsIntoSchedule(state.schedule, overrides);
-      const changes = computeScheduleDiff(state.schedule.events, merged.events);
-      const addedCount = changes.filter((c) => c.kind === 'added').length;
-      const modifiedCount = changes.filter((c) => c.kind === 'modified').length;
-      const removedCount = changes.filter((c) => c.kind === 'removed').length;
-      const nextSeq = changes.length > 0 ? state.sequence + 1 : state.sequence;
-      const now = new Date().toISOString();
-
-      state = {
-        ...state,
-        sequence: nextSeq,
-        lastSyncedAt: now,
-        sourceLabel: `Google Sheets (${provided.map((c) => `Akt ${c}`).join(', ')})`,
-        sourceConfig: {
-          ...state.sourceConfig,
-          mode: 'per-cohort',
-          cohortUrls: cleanedUrls,
-        },
-        schedule: merged,
-        logs: [
-          {
-            id: `gs-4-${Date.now()}`,
-            timestamp: now,
-            sourceType: 'sheets-4' as const,
-            sourceLabel: `4 Sheet Angkatan (${provided.join(', ')})`,
-            sequence: nextSeq,
-            addedCount,
-            modifiedCount,
-            removedCount,
-            totalEvents: merged.events.length,
-            changes: changes.slice(0, 50),
-          },
-          ...state.logs,
-        ].slice(0, 30),
-      };
-      saveState(state);
+      await performSheetSync('manual', {
+        ...state.sourceConfig,
+        mode: 'per-cohort',
+        cohortUrls: cleanedUrls,
+      });
       res.json(buildApiResponse(true));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan tautan Google Sheets.';
       res.status(400).json({ error: msg });
     }
+  });
+
+  // Admin: configure background auto-polling interval and on/off toggle
+  app.post('/api/sync/auto-config', requireAdmin, (req: Request, res: Response) => {
+    const enabled = Boolean(req.body?.enabled);
+    const intervalSeconds = normalizeIntervalSeconds(req.body?.intervalSeconds);
+    state = {
+      ...state,
+      autoSync: {
+        ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+        enabled,
+        intervalSeconds,
+      },
+    };
+    saveState(state);
+    restartAutoPollTimer();
+    res.json(buildApiResponse(true));
+  });
+
+  // Admin: generate or rotate instant webhook secret for Google Apps Script
+  app.post('/api/sync/webhook-secret', requireAdmin, (_req: Request, res: Response) => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    state = {
+      ...state,
+      autoSync: {
+        ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+        webhookSecret: secret,
+      },
+    };
+    saveState(state);
+    res.json(buildApiResponse(true));
+  });
+
+  // Admin: revoke generated webhook secret
+  app.delete('/api/sync/webhook-secret', requireAdmin, (_req: Request, res: Response) => {
+    state = {
+      ...state,
+      autoSync: {
+        ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+        webhookSecret: undefined,
+      },
+    };
+    saveState(state);
+    res.json(buildApiResponse(true));
+  });
+
+  // Instant push webhook invoked by Google Apps Script whenever the spreadsheet changes
+  app.post('/api/sync/webhook', async (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(ip)) {
+      res.status(429).json({ error: 'Terlalu banyak permintaan. Coba beberapa saat lagi.' });
+      return;
+    }
+
+    const expectedSecret = getEnvWebhookSecret() || (state.autoSync?.webhookSecret ?? '');
+    if (!expectedSecret) {
+      res.status(401).json({ error: 'Webhook sinkronisasi belum diaktifkan oleh admin.' });
+      return;
+    }
+
+    const headerSecret =
+      typeof req.headers['x-sync-secret'] === 'string' ? req.headers['x-sync-secret'].trim() : '';
+    const bearerSecret = extractBearerToken(req) ?? '';
+    const provided = headerSecret || bearerSecret;
+
+    if (!provided || !verifyPlainConstantTime(provided, expectedSecret)) {
+      recordAttempt(ip);
+      res.status(401).json({ error: 'Kode webhook tidak valid.' });
+      return;
+    }
+
+    clearAttempts(ip);
+    if (!hasConfiguredSheetSource(state.sourceConfig)) {
+      res.status(400).json({ error: 'Belum ada tautan Google Sheets yang tersimpan.' });
+      return;
+    }
+
+    const result = await performSheetSync('webhook');
+    if (result.error) {
+      res.status(502).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      changed: result.changed,
+      skipped: Boolean(result.skipped),
+      sequence: state.sequence,
+      lastSyncedAt: state.lastSyncedAt,
+    });
   });
 
   app.post('/api/sync/reset', requireAdmin, (_req: Request, res: Response) => {
@@ -798,12 +1185,18 @@ async function startServer() {
     const nextSeq = changes.length > 0 ? state.sequence + 1 : state.sequence;
     const now = new Date().toISOString();
 
+    runtimeLastError = null;
     state = {
       ...state,
       sequence: nextSeq,
       lastSyncedAt: now,
       sourceLabel: 'SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L (Berkas Asli)',
       sourceConfig: createEmptySourceConfig(),
+      autoSync: {
+        ...(state.autoSync ?? { enabled: true, intervalSeconds: 60 }),
+        lastError: null,
+        lastContentHash: undefined,
+      },
       schedule: parsed,
       logs: [
         {
@@ -822,6 +1215,7 @@ async function startServer() {
       ].slice(0, 30),
     };
     saveState(state);
+    broadcastScheduleUpdate('reset');
     res.json(buildApiResponse(true));
   });
 
