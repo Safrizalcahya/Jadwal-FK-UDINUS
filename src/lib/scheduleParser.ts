@@ -309,6 +309,115 @@ export function extractTitleAndLocation(rawText: string): {
   };
 }
 
+const LECTURER_TITLE_PREFIX_RE =
+  /\b(?:Prof\.?|Dr\.?|dr\.?|drg\.?|Ns\.?|Apt\.?|Ir\.?)\s+(?!(?:Sp|S|M|Ph)\b)[A-ZÀ-ÿ][a-zA-ZÀ-ÿ'-]+(?:\s+(?!(?:Sp|S|M|Ph)\b)[A-ZÀ-ÿ][a-zA-ZÀ-ÿ'-]+){0,3}(?:\s*,?\s*(?:S\.Ked|S\.Kep|S\.Farm|M\.Kes|M\.Biomed|M\.Sc|M\.Si|M\.Pd|M\.Kep|M\.Gz|M\.Farm|M\.H|M\.M|Ph\.D|MMR|MPH|MARS|Sp\.[A-Za-z0-9()\-]+|FINASIM|FICS|FISQua))*/g;
+
+const LECTURER_LABEL_RE =
+  /(?:dosen|pengajar|pengampu|pembimbing|penguji|narasumber|pemateri|moderator|fasilitator|tutor|tim\s+dosen)\s*[:\-]\s*([^/|;\n()]+)/gi;
+
+const DEGREE_SUFFIX_RE =
+  /\b(?:s\s*ked|s\s*kep|s\s*farm|m\s*kes|m\s*biomed|m\s*sc|m\s*si|m\s*pd|m\s*kep|m\s*gz|m\s*farm|m\s*h|m\s*m|ph\s*d|mmr|mph|mars|finasim|fics|fisqua|sp(?:\s*[a-z]{1,5})?(?:\s*k)?)\b/gi;
+
+export function normalizeLecturerKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\b(prof|dr|drg|ns|apt|h|hj)\./g, '$1 ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(DEGREE_SUFFIX_RE, ' ')
+    .replace(/\b(prof|dr|drg|ns|apt|h|hj)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanLecturerDisplay(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[\s:,\-–/]+|[\s:,\-–/]+$/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * Extracts Indonesian lecturer names (especially FK/medical titles such as
+ * dr., drg., Prof., Dr., Sp.PD, M.Kes, etc.) or explicit "Dosen: ..." labels.
+ */
+export function extractLecturers(rawText: string, extraColumnText = ''): string[] {
+  const found = new Map<string, string>();
+  const addCandidate = (value: string) => {
+    const cleaned = cleanLecturerDisplay(value);
+    if (cleaned.length < 3) return;
+    // Skip obvious non-person tokens
+    if (/^(l\.?\d\.\d|lab\.?|osce|online|ruang|angkatan|blok|ujian|remidi|soca|uab|uas|uts|cbt)/i.test(cleaned)) {
+      return;
+    }
+    const key = normalizeLecturerKey(cleaned);
+    if (key.length < 3) return;
+    if (!found.has(key)) {
+      found.set(key, cleaned);
+    }
+  };
+
+  // 1. Explicit dedicated "Dosen" column if present
+  if (extraColumnText.trim()) {
+    const parts = extraColumnText.split(/[;&/\n]|(?:\bdan\b)/i);
+    for (const part of parts) {
+      addCandidate(part);
+    }
+  }
+
+  // 2. Explicit labeled sections: "Dosen: dr. A, dr. B"
+  LECTURER_LABEL_RE.lastIndex = 0;
+  let labelMatch: RegExpExecArray | null;
+  while ((labelMatch = LECTURER_LABEL_RE.exec(rawText)) !== null) {
+    const segment = labelMatch[1] ?? '';
+    const parts = segment.split(/[;&\n]|(?:\bdan\b)/i);
+    for (const p of parts) {
+      addCandidate(p);
+    }
+  }
+
+  // 3. Medical / academic titled names anywhere in cell text
+  LECTURER_TITLE_PREFIX_RE.lastIndex = 0;
+  let titleMatch: RegExpExecArray | null;
+  while ((titleMatch = LECTURER_TITLE_PREFIX_RE.exec(rawText)) !== null) {
+    addCandidate(titleMatch[0]);
+  }
+
+  return Array.from(found.values());
+}
+
+export function timeToMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  if (Number.isNaN(h) || Number.isNaN(m)) return 0;
+  return h * 60 + m;
+}
+
+export function minutesToTime(total: number): string {
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return `${String(h).padStart(2, '0')}.${String(m).padStart(2, '0')}`;
+}
+
+export function intervalsOverlap(
+  startA: string,
+  endA: string,
+  startB: string,
+  endB: string
+): { overlap: boolean; rangeLabel: string } {
+  const a1 = timeToMinutes(startA);
+  const a2 = timeToMinutes(endA);
+  const b1 = timeToMinutes(startB);
+  const b2 = timeToMinutes(endB);
+  const start = Math.max(a1, b1);
+  const end = Math.min(a2, b2);
+  if (start < end) {
+    return {
+      overlap: true,
+      rangeLabel: `${minutesToTime(start)}-${minutesToTime(end)}`,
+    };
+  }
+  return { overlap: false, rangeLabel: '' };
+}
+
 function isBlockHeaderLine(row: string[]): boolean {
   const c0 = (row[0] ?? '').trim();
   const c1 = (row[1] ?? '').trim();
@@ -487,6 +596,7 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
       if (!cellText) continue;
 
       const { title, locationRaw, roomTokens } = extractTitleAndLocation(cellText);
+      const lecturers = extractLecturers(cellText);
       const category = detectCategory(cellText);
       const blockTitle = activeBlocks[cohort.id] ?? cohort.label;
       const startCompact = parsedTime.startTime.replace(':', '');
@@ -512,6 +622,7 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
         title,
         locationRaw,
         roomTokens,
+        lecturers,
         category,
         sourceLine: originLine,
         note,
@@ -629,6 +740,7 @@ export function parseSingleCohortCsv(
     const rawActivity = r[2] ?? '';
     const extraRoom = r[3] ?? '';
     const extraBlock = r[4] ?? '';
+    const extraLecturer = r[5] ?? '';
 
     if (extraBlock) currentBlock = extraBlock;
     if (!parsedTime || !currentDateIso || !rawActivity) continue;
@@ -638,6 +750,7 @@ export function parseSingleCohortCsv(
         ? `${rawActivity} / ${extraRoom}`
         : rawActivity;
     const { title, locationRaw, roomTokens } = extractTitleAndLocation(combinedText);
+    const lecturers = extractLecturers(combinedText, extraLecturer);
     const startCompact = parsedTime.startTime.replace(':', '');
     const hash = stableHash(`${cohortId}|${currentDateIso}|${parsedTime.slot}|${combinedText}`);
     const uid = `fk-udinus-${cohortId}-${currentDateIso}-${startCompact}-${hash}@dinus.ac.id`;
@@ -661,6 +774,7 @@ export function parseSingleCohortCsv(
       title,
       locationRaw,
       roomTokens,
+      lecturers,
       category: detectCategory(combinedText),
       sourceLine: i + 1,
     });
@@ -792,40 +906,141 @@ export interface RoomConflict {
   events: ScheduleEvent[];
 }
 
+export interface LecturerConflict {
+  key: string;
+  lecturer: string;
+  lecturerKey: string;
+  dateIso: string;
+  dateLabel: string;
+  dayName: string;
+  overlapRange: string;
+  isCrossCohort: boolean;
+  events: ScheduleEvent[];
+}
+
 export function detectRoomConflicts(events: ScheduleEvent[]): RoomConflict[] {
-  const bucket = new Map<string, ScheduleEvent[]>();
+  const byDateAndRoom = new Map<string, ScheduleEvent[]>();
 
   for (const ev of events) {
     if (ev.category === 'Libur') continue;
     for (const room of ev.roomTokens) {
       if (room === 'Online') continue;
-      const key = `${ev.dateIso}|${ev.timeSlot}|${room}`;
-      const list = bucket.get(key) ?? [];
+      const key = `${ev.dateIso}|${room}`;
+      const list = byDateAndRoom.get(key) ?? [];
       list.push(ev);
-      bucket.set(key, list);
+      byDateAndRoom.set(key, list);
     }
   }
 
-  const conflicts: RoomConflict[] = [];
-  for (const [key, list] of bucket) {
-    // Only flag when 2+ different cohorts/events occupy the exact same room and slot
-    if (list.length > 1) {
-      const sample = list[0];
-      const room = key.split('|')[2];
-      conflicts.push({
-        key,
-        dateIso: sample.dateIso,
-        dateLabel: sample.dateLabel,
-        dayName: sample.dayName,
-        timeSlot: sample.timeSlot,
-        room,
-        events: list,
-      });
+  const seenGroups = new Map<string, RoomConflict>();
+  for (const [key, list] of byDateAndRoom) {
+    if (list.length < 2) continue;
+    const room = key.split('|')[1];
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        const check = intervalsOverlap(a.startTime, a.endTime, b.startTime, b.endTime);
+        if (!check.overlap) continue;
+        const groupKey = `${a.dateIso}|${check.rangeLabel}|${room}`;
+        const existing = seenGroups.get(groupKey);
+        if (existing) {
+          if (!existing.events.some((e) => e.id === a.id)) existing.events.push(a);
+          if (!existing.events.some((e) => e.id === b.id)) existing.events.push(b);
+        } else {
+          seenGroups.set(groupKey, {
+            key: groupKey,
+            dateIso: a.dateIso,
+            dateLabel: a.dateLabel,
+            dayName: a.dayName,
+            timeSlot: check.rangeLabel,
+            room,
+            events: [a, b],
+          });
+        }
+      }
     }
   }
 
-  return conflicts.sort((a, b) => {
+  return Array.from(seenGroups.values()).sort((a, b) => {
     if (a.dateIso !== b.dateIso) return a.dateIso.localeCompare(b.dateIso);
     return a.timeSlot.localeCompare(b.timeSlot);
   });
+}
+
+export function detectLecturerConflicts(events: ScheduleEvent[]): LecturerConflict[] {
+  const byDateAndLecturer = new Map<
+    string,
+    { displayName: string; lecturerKey: string; events: ScheduleEvent[] }
+  >();
+
+  for (const ev of events) {
+    if (ev.category === 'Libur') continue;
+    const names = ev.lecturers && ev.lecturers.length > 0 ? ev.lecturers : extractLecturers(ev.rawText);
+    for (const name of names) {
+      const lKey = normalizeLecturerKey(name);
+      if (!lKey) continue;
+      const bucketKey = `${ev.dateIso}|${lKey}`;
+      const existing = byDateAndLecturer.get(bucketKey);
+      if (existing) {
+        if (!existing.events.some((e) => e.id === ev.id)) existing.events.push(ev);
+      } else {
+        byDateAndLecturer.set(bucketKey, {
+          displayName: name,
+          lecturerKey: lKey,
+          events: [ev],
+        });
+      }
+    }
+  }
+
+  const seenGroups = new Map<string, LecturerConflict>();
+  for (const bucket of byDateAndLecturer.values()) {
+    const list = bucket.events;
+    if (list.length < 2) continue;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        const check = intervalsOverlap(a.startTime, a.endTime, b.startTime, b.endTime);
+        if (!check.overlap) continue;
+        const groupKey = `${a.dateIso}|${check.rangeLabel}|${bucket.lecturerKey}`;
+        const existing = seenGroups.get(groupKey);
+        if (existing) {
+          if (!existing.events.some((e) => e.id === a.id)) existing.events.push(a);
+          if (!existing.events.some((e) => e.id === b.id)) existing.events.push(b);
+          existing.isCrossCohort = new Set(existing.events.map((e) => e.cohort)).size > 1;
+        } else {
+          seenGroups.set(groupKey, {
+            key: groupKey,
+            lecturer: bucket.displayName,
+            lecturerKey: bucket.lecturerKey,
+            dateIso: a.dateIso,
+            dateLabel: a.dateLabel,
+            dayName: a.dayName,
+            overlapRange: check.rangeLabel,
+            isCrossCohort: a.cohort !== b.cohort,
+            events: [a, b],
+          });
+        }
+      }
+    }
+  }
+
+  return Array.from(seenGroups.values()).sort((a, b) => {
+    if (a.dateIso !== b.dateIso) return a.dateIso.localeCompare(b.dateIso);
+    return a.overlapRange.localeCompare(b.overlapRange);
+  });
+}
+
+export function listUniqueLecturers(events: ScheduleEvent[]): string[] {
+  const map = new Map<string, string>();
+  for (const ev of events) {
+    const names = ev.lecturers && ev.lecturers.length > 0 ? ev.lecturers : extractLecturers(ev.rawText);
+    for (const n of names) {
+      const k = normalizeLecturerKey(n);
+      if (k && !map.has(k)) map.set(k, n);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'id'));
 }

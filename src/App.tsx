@@ -1,6 +1,7 @@
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { CalendarExportModal } from './components/CalendarExportModal.tsx';
+import { ConflictView } from './components/ConflictView.tsx';
 import { EventDetailDrawer } from './components/EventDetailDrawer.tsx';
 import { MatrixView } from './components/MatrixView.tsx';
 import { RoomView } from './components/RoomView.tsx';
@@ -129,6 +130,13 @@ export default function App() {
 
             {activeTab === 'ruang' && (
               <RoomView
+                schedule={data.schedule}
+                onSelectEvent={setSelectedEvent}
+              />
+            )}
+
+            {activeTab === 'tabrakan' && (
+              <ConflictView
                 schedule={data.schedule}
                 onSelectEvent={setSelectedEvent}
               />

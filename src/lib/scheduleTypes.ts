@@ -124,6 +124,7 @@ export interface ScheduleEvent {
   title: string; // cleaned display title
   locationRaw: string;
   roomTokens: string[]; // expanded normalized rooms e.g. L.3.1, L.3.2
+  lecturers?: string[]; // extracted lecturer names when present in sheet
   category: EventCategory;
   sourceLine: number;
   note?: string;

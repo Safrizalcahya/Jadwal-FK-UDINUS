@@ -1,4 +1,4 @@
-import { Calendar, Clock, Download, ExternalLink, FileText, MapPin, X } from 'lucide-react';
+import { Calendar, Clock, Download, ExternalLink, FileText, MapPin, User, X } from 'lucide-react';
 import { useEffect } from 'react';
 import {
   buildGoogleCalendarLink,
@@ -127,6 +127,18 @@ export function EventDetailDrawer({ event, sequence, onClose }: EventDetailDrawe
                 </div>
               </div>
             </div>
+
+            {event.lecturers && event.lecturers.length > 0 && (
+              <div className="flex items-start gap-3">
+                <User className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="text-xs text-slate-500">Dosen Terdeteksi</div>
+                  <div className="font-medium text-slate-900 break-words">
+                    {event.lecturers.join(', ')}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="border-t border-slate-100 pt-5 space-y-2">
