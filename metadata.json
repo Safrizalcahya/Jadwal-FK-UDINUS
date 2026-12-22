@@ -1,0 +1,6 @@
+{
+  "name": "Jadwal FK Udinus",
+  "description": "Sistem informasi dan sinkronisasi jadwal perkuliahan, ujian, dan penggunaan Gedung L Fakultas Kedokteran Universitas Dian Nuswantoro untuk mahasiswa, dosen, dan civitas akademika.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

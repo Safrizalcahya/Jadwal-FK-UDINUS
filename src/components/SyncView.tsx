@@ -1,0 +1,621 @@
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  RotateCcw,
+  Upload,
+} from 'lucide-react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  COHORT_LIST,
+  type ScheduleApiResponse,
+  type SheetSourceConfig,
+} from '../lib/scheduleTypes.ts';
+
+interface SyncViewProps {
+  data: ScheduleApiResponse;
+  onDataUpdated: (next: ScheduleApiResponse) => void;
+}
+
+function formatDateTime(iso: string): string {
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
+}
+
+export function SyncView({ data, onDataUpdated }: SyncViewProps) {
+  const [mode, setMode] = useState<'master' | 'per-cohort'>(data.sourceConfig.mode);
+  const [masterUrl, setMasterUrl] = useState(data.sourceConfig.masterUrl);
+  const [cohortUrls, setCohortUrls] = useState<SheetSourceConfig['cohortUrls']>({
+    ...data.sourceConfig.cohortUrls,
+  });
+
+  const [csvText, setCsvText] = useState('');
+  const [csvLabel, setCsvLabel] = useState('');
+  const [syncingUrl, setSyncingUrl] = useState(false);
+  const [syncingCsv, setSyncingCsv] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const [copiedFeed, setCopiedFeed] = useState<string | null>(null);
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const feedRows = [
+    { id: 'all', label: 'Semua Jadwal Gedung L', count: data.schedule.events.length },
+    {
+      id: 'mahasiswa',
+      label: 'Semua Mahasiswa (2023–2026)',
+      count: data.schedule.events.filter((e) =>
+        ['2026', '2025', '2024', '2023'].includes(e.cohort)
+      ).length,
+    },
+    ...COHORT_LIST.map((c) => ({
+      id: c.id,
+      label: c.label,
+      count: data.schedule.events.filter((e) => e.cohort === c.id).length,
+    })),
+  ];
+
+  const handleCopyFeed = async (id: string) => {
+    const url = `${origin}/api/calendar.ics?cohort=${encodeURIComponent(id)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedFeed(id);
+      setTimeout(() => setCopiedFeed(null), 2000);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = url;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedFeed(id);
+      setTimeout(() => setCopiedFeed(null), 2000);
+    }
+  };
+
+  const handleSheetSync = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSyncingUrl(true);
+    try {
+      const res = await fetch('/api/sync/sheet-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          masterUrl,
+          cohortUrls,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || 'Gagal menyinkronkan Google Sheets.');
+      }
+      onDataUpdated(json as ScheduleApiResponse);
+      const latest = (json as ScheduleApiResponse).logs[0];
+      setFeedback({
+        type: 'success',
+        message: `Sinkronisasi berhasil. ${latest.totalEvents} agenda dimuat (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${json.sequence}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Terjadi kesalahan saat sinkronisasi.',
+      });
+    } finally {
+      setSyncingUrl(false);
+    }
+  };
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setCsvLabel(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setCsvText(reader.result);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  };
+
+  const handleManualCsvSync = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (!csvText.trim()) {
+      setFeedback({
+        type: 'error',
+        message: 'Pilih berkas CSV atau tempel teks CSV terlebih dahulu.',
+      });
+      return;
+    }
+    setSyncingCsv(true);
+    try {
+      const res = await fetch('/api/sync/master-csv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          csvText,
+          label: csvLabel.trim() || 'Unggah CSV Manual',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || 'Gagal memproses berkas CSV.');
+      }
+      onDataUpdated(json as ScheduleApiResponse);
+      const latest = (json as ScheduleApiResponse).logs[0];
+      setFeedback({
+        type: 'success',
+        message: `CSV berhasil diterapkan. ${latest.totalEvents} agenda aktif (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${json.sequence}.`,
+      });
+      setCsvText('');
+      setCsvLabel('');
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal menerapkan CSV.',
+      });
+    } finally {
+      setSyncingCsv(false);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    setResetting(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/sync/reset', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || 'Gagal memulihkan data asli.');
+      }
+      onDataUpdated(json as ScheduleApiResponse);
+      setShowResetConfirm(false);
+      setMasterUrl('');
+      setCohortUrls({ '2026': '', '2025': '', '2024': '', '2023': '' });
+      setFeedback({
+        type: 'success',
+        message: 'Jadwal berhasil dipulihkan ke berkas asli SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal memulihkan data.',
+      });
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+            Sinkronisasi Google Sheets & Calendar
+          </h1>
+          <p className="text-sm text-slate-600 max-w-2xl">
+            Hubungkan 1 tautan master Gedung L atau 4 tautan sheet per angkatan (2026, 2025, 2024, 2023). Setiap perubahan akan otomatis menaikkan revisi feed <span className="font-mono">.ics</span> untuk Google Calendar mahasiswa.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowResetConfirm(true)}
+          className="self-start lg:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer"
+        >
+          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Pulihkan Data Asli</span>
+        </button>
+      </div>
+
+      {feedback && (
+        <div
+          role="status"
+          className={`flex items-start gap-2.5 px-4 py-3 rounded-md border text-sm ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <Check className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
+
+      {/* Section 1: Google Calendar Feed URLs */}
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              01. Link Langganan Google Calendar Mahasiswa
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Mahasiswa cukup menambahkan URL ini sekali di Google Calendar (Kalender lain → Dari URL).
+            </p>
+          </div>
+          <div className="text-xs text-slate-600 tabular-nums">
+            Revisi feed aktif: <strong className="font-mono">#{data.sequence}</strong>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse min-w-[680px] text-sm">
+            <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+              <tr>
+                <th className="px-6 py-2.5 text-left font-semibold">Kelompok</th>
+                <th className="px-4 py-2.5 text-right font-semibold">Agenda</th>
+                <th className="px-4 py-2.5 text-left font-semibold">URL Feed (.ics)</th>
+                <th className="px-6 py-2.5 text-right font-semibold">Aksi</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {feedRows.map((row) => {
+                const url = `${origin}/api/calendar.ics?cohort=${encodeURIComponent(row.id)}`;
+                const isCopied = copiedFeed === row.id;
+                return (
+                  <tr key={row.id} className="hover:bg-slate-50/70">
+                    <td className="px-6 py-3 text-xs font-semibold text-slate-900 whitespace-nowrap">
+                      {row.label}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
+                      {row.count}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[11px] text-slate-600 truncate max-w-[320px]">
+                      {url}
+                    </td>
+                    <td className="px-6 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyFeed(row.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 cursor-pointer"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span>Disalin</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Salin</span>
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={`/api/calendar.ics?cohort=${encodeURIComponent(row.id)}`}
+                          download={`jadwal-fk-udinus-${row.id}.ics`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>.ics</span>
+                        </a>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span>
+            Tips: Di Google Calendar desktop, klik ikon <strong>+</strong> di samping <em>Kalender lain</em> → <strong>Dari URL</strong>.
+          </span>
+          <a
+            href="https://calendar.google.com/calendar/u/0/r/settings/addbyurl"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-semibold text-[#0B3B6E] hover:underline"
+          >
+            <span>Buka Halaman Tambah URL Google Calendar</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      </section>
+
+      {/* Section 2: Google Sheets Sync + Manual CSV Upload */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        <form
+          onSubmit={handleSheetSync}
+          className="bg-white border border-slate-200 rounded-lg p-6 space-y-5"
+        >
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-slate-900">
+              02. Tarik Data dari Google Sheets
+            </h2>
+            <p className="text-xs text-slate-500">
+              Pastikan sheet dibagikan publik (<em>Siapa saja memiliki tautan dapat melihat</em>) atau <em>Publikasikan ke web → CSV</em>.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+            <button
+              type="button"
+              onClick={() => setMode('master')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                mode === 'master'
+                  ? 'bg-white text-[#0B3B6E] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              1 Link Master Gedung L
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('per-cohort')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                mode === 'per-cohort'
+                  ? 'bg-white text-[#0B3B6E] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              4 Sheet per Angkatan
+            </button>
+          </div>
+
+          {mode === 'master' ? (
+            <div className="space-y-2">
+              <label
+                htmlFor="master-sheet-url"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Tautan Google Sheets Master (Semua Angkatan)
+              </label>
+              <input
+                id="master-sheet-url"
+                type="url"
+                value={masterUrl}
+                onChange={(e) => setMasterUrl(e.target.value)}
+                placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=0"
+                className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+              />
+              <p className="text-[11px] text-slate-500">
+                Sistem otomatis mengonversi tautan berbagi atau pubhtml menjadi ekspor CSV.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {(['2026', '2025', '2024', '2023'] as const).map((year) => (
+                <div key={year} className="space-y-1">
+                  <label
+                    htmlFor={`sheet-url-${year}`}
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Sheet Angkatan {year}
+                  </label>
+                  <input
+                    id={`sheet-url-${year}`}
+                    type="url"
+                    value={cohortUrls[year]}
+                    onChange={(e) =>
+                      setCohortUrls((prev) => ({ ...prev, [year]: e.target.value }))
+                    }
+                    placeholder={`https://docs.google.com/spreadsheets/d/.../edit#gid=...`}
+                    className="w-full h-9 px-3 rounded-md border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                  />
+                </div>
+              ))}
+              <p className="text-[11px] text-slate-500">
+                Mendukung format kolom <span className="font-mono">Tanggal, Jam, Kegiatan, Ruang</span> atau format master 8 kolom.
+              </p>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={syncingUrl}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingUrl ? 'animate-spin' : ''}`} />
+            <span>{syncingUrl ? 'Menyinkronkan...' : 'Sinkronkan dari Google Sheets'}</span>
+          </button>
+        </form>
+
+        <form
+          onSubmit={handleManualCsvSync}
+          className="bg-white border border-slate-200 rounded-lg p-6 space-y-5"
+        >
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-slate-900">
+              03. Unggah atau Tempel CSV Manual
+            </h2>
+            <p className="text-xs text-slate-500">
+              Cocok untuk memperbarui jadwal secara cepat dari ekspor Excel / Google Sheets (format Gedung L).
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Pilih Berkas CSV</span>
+                <input
+                  type="file"
+                  accept=".csv,text/csv,text/plain"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </label>
+              {csvLabel && (
+                <span className="text-xs text-slate-600 truncate max-w-[220px]">
+                  {csvLabel}
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="manual-csv-textarea"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Atau tempel isi CSV langsung
+              </label>
+              <textarea
+                id="manual-csv-textarea"
+                rows={5}
+                value={csvText}
+                onChange={(e) => setCsvText(e.target.value)}
+                placeholder="Minggu 1 / Minggu 7,,KBE SUSULAN_mgg1/ Angkatan 2026,..."
+                className="w-full p-3 rounded-md border border-slate-300 bg-white font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={syncingCsv}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-900 text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{syncingCsv ? 'Memproses...' : 'Terapkan Perubahan CSV'}</span>
+          </button>
+        </form>
+      </div>
+
+      {/* Section 3: Change History & Diff Log */}
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200">
+          <h2 className="text-base font-bold text-slate-900">
+            04. Riwayat Sinkronisasi & Perubahan
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Setiap perubahan yang terdeteksi dibandingkan terhadap versi sebelumnya dan otomatis memicu pembaruan revisi feed Google Calendar.
+          </p>
+        </div>
+
+        <div className="divide-y divide-slate-100">
+          {data.logs.map((log) => (
+            <div key={log.id} className="px-6 py-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                  <span className="font-mono font-bold text-[#0B3B6E]">
+                    Revisi #{log.sequence}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span className="font-semibold text-slate-900">{log.sourceLabel}</span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span className="text-slate-500 tabular-nums">
+                    {formatDateTime(log.timestamp)}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-600 tabular-nums">
+                  {log.totalEvents} total ·{' '}
+                  <span className="text-emerald-700">+{log.addedCount} baru</span> ·{' '}
+                  <span className="text-amber-700">~{log.modifiedCount} diubah</span> ·{' '}
+                  <span className="text-red-700">-{log.removedCount} dihapus</span>
+                </div>
+              </div>
+
+              {log.changes.length > 0 && (
+                <div className="mt-2 space-y-1.5 border-t border-slate-100 pt-2.5">
+                  {log.changes.slice(0, 8).map((ch, idx) => (
+                    <div key={`${ch.cohort}-${ch.dateIso}-${idx}`} className="text-xs text-slate-700">
+                      <span
+                        className={`font-semibold mr-2 ${
+                          ch.kind === 'added'
+                            ? 'text-emerald-700'
+                            : ch.kind === 'modified'
+                            ? 'text-amber-700'
+                            : 'text-red-700'
+                        }`}
+                      >
+                        {ch.kind === 'added'
+                          ? 'Baru'
+                          : ch.kind === 'modified'
+                          ? 'Diubah'
+                          : 'Dihapus'}
+                      </span>
+                      <span className="font-medium text-slate-900">{ch.summary}:</span>{' '}
+                      {ch.kind === 'modified' ? (
+                        <span className="text-slate-600">
+                          <span className="line-through opacity-70">{ch.before}</span> →{' '}
+                          <span>{ch.after}</span>
+                        </span>
+                      ) : (
+                        <span className="text-slate-600">{ch.after || ch.before}</span>
+                      )}
+                    </div>
+                  ))}
+                  {log.changes.length > 8 && (
+                    <div className="text-xs text-slate-500">
+                      +{log.changes.length - 8} perubahan lainnya
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Custom confirmation dialog for reset (never window.confirm) */}
+      {showResetConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-confirm-title"
+        >
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+            onClick={() => setShowResetConfirm(false)}
+          />
+          <div className="relative z-10 w-full max-w-md bg-white rounded-lg border border-slate-200 shadow-xl p-6 space-y-4">
+            <h3 id="reset-confirm-title" className="text-base font-bold text-slate-900">
+              Pulihkan jadwal ke data asli?
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Tindakan ini akan mengganti jadwal aktif saat ini dengan berkas awal{' '}
+              <span className="font-mono text-xs">SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L</span>{' '}
+              serta menghapus konfigurasi tautan Google Sheets tersimpan.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowResetConfirm(false)}
+                className="px-4 py-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={handleConfirmReset}
+                className="px-4 py-2 rounded-md bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {resetting ? 'Memulihkan...' : 'Ya, Pulihkan'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

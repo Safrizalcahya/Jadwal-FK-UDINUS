@@ -1,0 +1,43 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-udinus: #0B3B6E;
+  --color-udinus-hover: #082D54;
+  --color-udinus-soft: #EFF6FF;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for wide Gedung L matrix */
+.matrix-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.matrix-scroll::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+.matrix-scroll::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 4px;
+}
+.matrix-scroll::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
