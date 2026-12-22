@@ -18,6 +18,11 @@
     Permissions-Policy = "camera=(), microphone=(), geolocation=()"
 
 [[redirects]]
+  from = "/api/schedule"
+  to = "/.netlify/functions/schedule"
+  status = 200
+
+[[redirects]]
   from = "/api/calendar.ics"
   to = "/.netlify/functions/calendar"
   status = 200

@@ -37,8 +37,17 @@ export default function App() {
     }
     try {
       const json = await loadScheduleData();
+      const prevVersion = lastSeqRef.current;
+      const nextVersion = json.sequence;
       setData(json);
-      lastSeqRef.current = json.sequence;
+      lastSeqRef.current = nextVersion;
+      if (silent && prevVersion > 0 && nextVersion !== prevVersion) {
+        setLiveUpdateNotice(
+          `Jadwal diperbarui otomatis dari Google Sheets (Revisi #${nextVersion}).`
+        );
+        if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = setTimeout(() => setLiveUpdateNotice(null), 6000);
+      }
     } catch (err) {
       if (!silent) {
         setError(
@@ -58,47 +67,75 @@ export default function App() {
     fetchSchedule(false);
   }, [fetchSchedule]);
 
-  // Real-time live sync subscription when running against the Node.js server
+  // Real-time live sync subscription: SSE on Node.js server, auto-poll fallback on Netlify
   useEffect(() => {
-    if (loading || !data || !isServerApiAvailable() || typeof EventSource === 'undefined') {
+    if (loading || !data || !isServerApiAvailable()) {
       return;
     }
 
-    const source = new EventSource('/api/schedule/stream');
-    source.addEventListener('schedule-updated', (ev) => {
-      try {
-        const payload = JSON.parse((ev as MessageEvent).data) as {
-          sequence?: number;
-          trigger?: string;
-        };
-        if (typeof payload.sequence === 'number' && payload.sequence !== lastSeqRef.current) {
+    let source: EventSource | null = null;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
+    let sseConnected = false;
+
+    const startPolling = () => {
+      if (pollInterval) return;
+      pollInterval = setInterval(() => {
+        if (document.visibilityState === 'visible') {
           void fetchSchedule(true);
-          if (payload.trigger === 'auto-poll' || payload.trigger === 'webhook') {
-            setLiveUpdateNotice(
-              `Jadwal diperbarui otomatis dari Google Sheets (Revisi #${payload.sequence}).`
-            );
-            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-            noticeTimerRef.current = setTimeout(() => setLiveUpdateNotice(null), 6000);
-          }
         }
-      } catch {
+      }, 60000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
         void fetchSchedule(true);
       }
-    });
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    source.addEventListener('hello', (ev) => {
-      try {
-        const payload = JSON.parse((ev as MessageEvent).data) as { sequence?: number };
-        if (typeof payload.sequence === 'number' && payload.sequence > lastSeqRef.current) {
+    if (typeof EventSource !== 'undefined') {
+      source = new EventSource('/api/schedule/stream');
+      source.addEventListener('hello', (ev) => {
+        sseConnected = true;
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as { sequence?: number };
+          if (typeof payload.sequence === 'number' && payload.sequence !== lastSeqRef.current) {
+            void fetchSchedule(true);
+          }
+        } catch {
+          // Ignore malformed hello frame
+        }
+      });
+
+      source.addEventListener('schedule-updated', (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            sequence?: number;
+          };
+          if (typeof payload.sequence === 'number' && payload.sequence !== lastSeqRef.current) {
+            void fetchSchedule(true);
+          }
+        } catch {
           void fetchSchedule(true);
         }
-      } catch {
-        // Ignore malformed hello frame
-      }
-    });
+      });
+
+      source.onerror = () => {
+        // On Netlify serverless hosting there is no SSE stream: close and switch to polling
+        if (!sseConnected) {
+          source?.close();
+          source = null;
+          startPolling();
+        }
+      };
+    } else {
+      startPolling();
+    }
 
     return () => {
-      source.close();
+      source?.close();
+      if (pollInterval) clearInterval(pollInterval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (noticeTimerRef.current) {
         clearTimeout(noticeTimerRef.current);
       }

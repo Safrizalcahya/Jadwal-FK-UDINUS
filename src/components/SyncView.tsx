@@ -15,6 +15,7 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { buildIcsCalendar, triggerIcsDownload } from '../lib/calendarUtils.ts';
 import {
   fetchAdminStatus,
+  loadScheduleData,
   loginAdmin,
   logoutAdmin,
   resetScheduleData,
@@ -71,6 +72,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
   const [syncingUrl, setSyncingUrl] = useState(false);
   const [syncingCsv, setSyncingCsv] = useState(false);
   const [savingAutoSync, setSavingAutoSync] = useState(false);
+  const [refreshingLive, setRefreshingLive] = useState(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -577,19 +579,86 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
           Memeriksa status akses pengelola...
         </div>
       ) : adminStatus?.mode === 'static' ? (
-        <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-col sm:flex-row sm:items-start gap-4">
-          <ShieldCheck className="w-5 h-5 text-[#0B3B6E] shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-1.5">
-            <h2 className="text-base font-bold text-slate-900">
-              02. Mode Lihat Saja Aktif (Terproteksi)
-            </h2>
-            <p className="text-sm text-slate-600 leading-relaxed max-w-2xl">
-              Situs publik ini berjalan dalam mode <strong>hanya baca (read-only)</strong> sehingga mahasiswa, dosen, dan staff tidak dapat mengubah, menghapus, atau mengunggah ulang jadwal. Tidak ada kunci rahasia atau kredensial yang disimpan di sisi browser.
-            </p>
-            <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
-              Untuk memperbarui jadwal di Netlify, cukup perbarui berkas CSV sumber di repositori GitHub milik Anda lalu push — situs akan terpublikasi ulang secara otomatis.
-            </p>
+        <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <ShieldCheck className="w-5 h-5 text-[#0B3B6E] shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1.5">
+                <h2 className="text-base font-bold text-slate-900">
+                  {autoSync.hasSourceUrl
+                    ? '02. Sinkronisasi Otomatis Google Sheets Aktif (Netlify)'
+                    : '02. Mode Lihat Saja Aktif (Terproteksi)'}
+                </h2>
+                <p className="text-sm text-slate-600 leading-relaxed max-w-2xl">
+                  {autoSync.hasSourceUrl ? (
+                    <>
+                      Situs publik ini otomatis menarik data terbaru dari Google Sheets melalui server Netlify (diperbarui sekitar setiap <strong>30–60 detik</strong>) dalam mode <strong>hanya baca (read-only)</strong> sehingga mahasiswa, dosen, dan staff tidak dapat mengubah jadwal.
+                    </>
+                  ) : (
+                    <>
+                      Situs publik ini berjalan dalam mode <strong>hanya baca (read-only)</strong> sehingga mahasiswa, dosen, dan staff tidak dapat mengubah jadwal. Tidak ada tautan rahasia atau kredensial yang disimpan di sisi browser.
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {autoSync.hasSourceUrl && (
+              <button
+                type="button"
+                disabled={refreshingLive}
+                onClick={async () => {
+                  setRefreshingLive(true);
+                  setFeedback(null);
+                  try {
+                    const next = await loadScheduleData();
+                    onDataUpdated(next);
+                    setFeedback({
+                      type: 'success',
+                      message: `Data terbaru berhasil dimuat (${next.schedule.events.length} agenda).`,
+                    });
+                  } catch (err) {
+                    setFeedback({
+                      type: 'error',
+                      message: err instanceof Error ? err.message : 'Gagal memeriksa pembaruan.',
+                    });
+                  } finally {
+                    setRefreshingLive(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#0B3B6E] hover:bg-[#082D54] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap self-start cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingLive ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{refreshingLive ? 'Memeriksa...' : 'Cek Pembaruan Sekarang'}</span>
+              </button>
+            )}
           </div>
+
+          {!autoSync.hasSourceUrl && (
+            <div className="pt-3 border-t border-slate-100 space-y-2 text-xs text-slate-600 max-w-2xl">
+              <div className="font-semibold text-slate-900">
+                Cara mengaktifkan sinkronisasi otomatis Google Sheets di Netlify:
+              </div>
+              <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                <li>
+                  Pastikan spreadsheet diset ke <strong>Bagikan → Siapa saja yang memiliki tautan dapat melihat</strong>.
+                </li>
+                <li>
+                  Di dashboard Netlify, buka <strong>Site configuration → Environment variables</strong>, lalu tambahkan key <span className="font-mono text-slate-900">GOOGLE_SHEET_CSV_URL</span> berisi tautan tab Google Sheets Anda (pisahkan dengan <strong>koma</strong> jika ada beberapa tab periode seperti JADWAL I, II, III, IV).
+                </li>
+                <li>
+                  Lakukan <strong>Deploys → Trigger deploy</strong> sekali. Setelah itu, setiap perubahan di Google Sheets otomatis tampil di website dan feed kalender <span className="font-mono">.ics</span> dalam hitungan detik tanpa perlu <em>push</em> ulang.
+                </li>
+              </ol>
+            </div>
+          )}
+
+          {autoSync.hasSourceUrl && autoSync.lastCheckedAt && (
+            <div className="pt-2 border-t border-slate-100 text-xs text-slate-500 tabular-nums">
+              Terakhir diperiksa dari Google Sheets:{' '}
+              <strong className="text-slate-800">{formatDateTime(autoSync.lastCheckedAt)}</strong>
+            </div>
+          )}
         </section>
       ) : !isAuthenticatedAdmin ? (
         <section className="bg-white border border-slate-200 rounded-lg p-6 max-w-lg space-y-4">

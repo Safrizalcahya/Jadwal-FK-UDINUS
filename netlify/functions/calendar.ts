@@ -1,8 +1,6 @@
-import fs from 'fs';
-import path from 'path';
 import { buildIcsCalendar } from '../../src/lib/calendarUtils.ts';
-import { parseMasterScheduleCsv } from '../../src/lib/scheduleParser.ts';
 import { COHORT_MAP, type CohortId, type ScheduleEvent } from '../../src/lib/scheduleTypes.ts';
+import { loadLiveNetlifySchedule } from './_lib/liveSchedule.ts';
 
 interface NetlifyEvent {
   queryStringParameters?: Record<string, string | undefined>;
@@ -20,12 +18,8 @@ function isValidCohort(value: string): value is CohortId {
 
 export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   try {
-    const csvPath = path.resolve(
-      process.cwd(),
-      'public/assets/aistudio/SIMULASI_JADWAL_PENGGUNAAN_GEDUNG_L_820bdb1a'
-    );
-    const csv = fs.readFileSync(csvPath, 'utf-8');
-    const schedule = parseMasterScheduleCsv(csv);
+    const live = await loadLiveNetlifySchedule();
+    const schedule = live.schedule;
 
     const params = event.queryStringParameters ?? {};
     const cohortParam = String(params.cohort ?? 'all').trim();
@@ -64,7 +58,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       );
     }
 
-    const ics = buildIcsCalendar(events, calName, 1);
+    const ics = buildIcsCalendar(events, calName, live.sequence);
     const slug = cohortParam.replace(/[^a-zA-Z0-9_-]/g, '') || 'all';
 
     return {
@@ -72,7 +66,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       headers: {
         'Content-Type': 'text/calendar; charset=utf-8',
         'Content-Disposition': `inline; filename="jadwal-fk-udinus-${slug}.ics"`,
-        'Cache-Control': 'public, max-age=300',
+        'Cache-Control': 'public, max-age=60, s-maxage=60',
       },
       body: ics,
     };

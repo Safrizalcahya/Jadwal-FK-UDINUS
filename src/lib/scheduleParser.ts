@@ -230,6 +230,12 @@ function expandRoomRanges(locationStr: string): string[] {
   if (upper.includes('LAB MIKRO') || upper.includes('LAB. MIKRO')) {
     tokens.add('Lab. Mikro');
   }
+  if (upper.includes('LAB. ANATOMI') || upper.includes('LAB ANATOMI')) {
+    tokens.add('Lab. Anatomi');
+  }
+  if (upper.includes('LAB. PK') || upper.includes('LAB PK')) {
+    tokens.add('Lab. PK');
+  }
 
   // Expand ranges like L.3.1 - L.3.6
   const rangeRegex = /L\.?(\d)\.(\d{1,2})\s*[-–]\s*L\.?(\d)\.(\d{1,2})/gi;
@@ -418,18 +424,29 @@ export function intervalsOverlap(
   return { overlap: false, rangeLabel: '' };
 }
 
+function detectCohortFromHeader(header: string): CohortId | null {
+  const h = header.toLowerCase();
+  if (/koas\s*(?:tahun|th\.?)?\s*1\b/.test(h)) return 'koas1';
+  if (/koas\s*(?:tahun|th\.?)?\s*2\b/.test(h)) return 'koas2';
+  if (/(?:angkatan|akt\.?)\s*2026\b/.test(h)) return '2026';
+  if (/(?:angkatan|akt\.?)\s*2025\b/.test(h)) return '2025';
+  if (/(?:angkatan|akt\.?)\s*2024\b/.test(h)) return '2024';
+  if (/(?:angkatan|akt\.?)\s*2023\b/.test(h)) return '2023';
+  return null;
+}
+
 function isBlockHeaderLine(row: string[]): boolean {
   const c0 = (row[0] ?? '').trim();
   const c1 = (row[1] ?? '').trim();
   if (c0 || c1) return false;
   const nonEmpty = row.slice(2).filter((v) => v.trim().length > 0);
   if (nonEmpty.length === 0) return false;
-  return nonEmpty.every((cell) => /angkatan|blok|mgg|skripsi|koas/i.test(cell));
+  return nonEmpty.every((cell) => /angkatan|blok|mgg|skripsi|koas|semester/i.test(cell));
 }
 
 function isWeekHeaderLine(row: string[]): boolean {
   const c0 = (row[0] ?? '').trim();
-  return /^minggu\s*\d/i.test(c0);
+  return /^minggu\s*(?:\d|ke\b)/i.test(c0);
 }
 
 function isActivityLikeHeaderText(cell: string): boolean {
@@ -465,6 +482,30 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
   let currentDayName = '';
   let activeBlocks: Partial<Record<CohortId, string>> = {};
   let pendingCarryover: Partial<Record<CohortId, { rawText: string; sourceLine: number }>> = {};
+  let hasExplicitHeader = false;
+  let columnMap: { colIdx: number; cohortId: CohortId }[] = COHORT_LIST.map((c) => ({
+    colIdx: c.sheetColumnIndex,
+    cohortId: c.id,
+  }));
+
+  const applyDetectedColumns = (detectedCols: { colIdx: number; cohortId: CohortId }[]) => {
+    if (detectedCols.length < 2) return;
+    if (!hasExplicitHeader) {
+      columnMap = detectedCols;
+      hasExplicitHeader = true;
+      return;
+    }
+    const next = [...columnMap];
+    for (const entry of detectedCols) {
+      const existingIdx = next.findIndex((item) => item.cohortId === entry.cohortId);
+      if (existingIdx >= 0) {
+        next[existingIdx] = entry;
+      } else if (!next.some((item) => item.colIdx === entry.colIdx)) {
+        next.push(entry);
+      }
+    }
+    columnMap = next;
+  };
 
   const weekMap = new Map<
     string,
@@ -493,29 +534,41 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
   for (let i = 0; i < rows.length; i++) {
     const rawRow = rows[i];
     const sourceLine = i + 1;
-    const padded = Array.from({ length: 8 }, (_, idx) => (rawRow[idx] ?? '').trim());
+    const width = Math.max(8, rawRow.length);
+    const padded = Array.from({ length: width }, (_, idx) => (rawRow[idx] ?? '').trim());
     const hasContent = padded.some((v) => v.length > 0);
     if (!hasContent) continue;
 
-    // 1. Week Header Row (e.g. "Minggu 1 / Minggu 7", "minggu 7")
+    // 1. Week Header Row (e.g. "Minggu 1 / Minggu 7", "minggu 7", "Minggu ke", "Minggu 1")
     if (isWeekHeaderLine(padded)) {
-      currentWeekLabel = normalizeWeekLabel(padded[0]);
+      const normalized = normalizeWeekLabel(padded[0]);
+      currentWeekLabel = /^minggu\s+ke$/i.test(normalized) ? 'Minggu 1' : normalized;
       const baseNumMatch = currentWeekLabel.match(/Minggu\s*(\d+)/i);
       const baseKey = baseNumMatch
         ? `minggu-${baseNumMatch[1]}`
         : stableHash(currentWeekLabel.toLowerCase());
       currentWeekKey = weekMap.has(baseKey) ? `${baseKey}-${i}` : baseKey;
 
+      // Dynamically detect cohort columns if this header row explicitly names cohorts
+      const detectedCols: { colIdx: number; cohortId: CohortId }[] = [];
+      for (let colIdx = 2; colIdx < padded.length; colIdx++) {
+        const cid = detectCohortFromHeader(padded[colIdx]);
+        if (cid && !detectedCols.some((d) => d.cohortId === cid)) {
+          detectedCols.push({ colIdx, cohortId: cid });
+        }
+      }
+      applyDetectedColumns(detectedCols);
+
       const updatedBlocks: Partial<Record<CohortId, string>> = {};
-      for (const cohort of COHORT_LIST) {
-        const val = padded[cohort.sheetColumnIndex];
+      for (const { colIdx, cohortId } of columnMap) {
+        const val = padded[colIdx];
         if (!val) continue;
         if (isActivityLikeHeaderText(val)) {
           // Real edge case in attached file line 274: activity accidentally placed on week header row
-          pendingCarryover[cohort.id] = { rawText: val, sourceLine };
+          pendingCarryover[cohortId] = { rawText: val, sourceLine };
         } else {
-          activeBlocks[cohort.id] = val;
-          updatedBlocks[cohort.id] = val;
+          activeBlocks[cohortId] = val;
+          updatedBlocks[cohortId] = val;
         }
       }
 
@@ -531,19 +584,28 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
       continue;
     }
 
-    // 2. Mid-week Block Header Row (e.g. line 83 BLOK GIZI KLINIK & MARS_Mgg1/ Angkatan 2024)
+    // 2. Block Header Row (start of tab without "Minggu" text, OR mid-week block switch)
     if (isBlockHeaderLine(padded)) {
+      const detectedCols: { colIdx: number; cohortId: CohortId }[] = [];
+      for (let colIdx = 2; colIdx < padded.length; colIdx++) {
+        const cid = detectCohortFromHeader(padded[colIdx]);
+        if (cid && !detectedCols.some((d) => d.cohortId === cid)) {
+          detectedCols.push({ colIdx, cohortId: cid });
+        }
+      }
+      applyDetectedColumns(detectedCols);
+
       const changedBlocks: Partial<Record<CohortId, string>> = {};
-      for (const cohort of COHORT_LIST) {
-        const val = padded[cohort.sheetColumnIndex];
+      for (const { colIdx, cohortId } of columnMap) {
+        const val = padded[colIdx];
         if (val) {
-          activeBlocks[cohort.id] = val;
-          changedBlocks[cohort.id] = val;
+          activeBlocks[cohortId] = val;
+          changedBlocks[cohortId] = val;
         }
       }
       matrixRows.push({
-        kind: 'block-update',
-        label: 'Pergantian Blok',
+        kind: detectedCols.length >= 2 && !currentDateIso ? 'week-header' : 'block-update',
+        label: detectedCols.length >= 2 && !currentDateIso ? currentWeekLabel : 'Pergantian Blok',
         weekKey: currentWeekKey,
         sourceLine,
         blocks: changedBlocks,
@@ -579,8 +641,9 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
     const cells: Partial<Record<CohortId, ScheduleEvent>> = {};
     let hasAnyEvent = false;
 
-    for (const cohort of COHORT_LIST) {
-      let cellText = padded[cohort.sheetColumnIndex];
+    for (const { colIdx, cohortId } of columnMap) {
+      const cohort = COHORT_MAP[cohortId];
+      let cellText = padded[colIdx];
       let originLine = sourceLine;
       let note: string | undefined;
 
@@ -687,6 +750,102 @@ export function parseMasterScheduleCsv(csvText: string): ParsedSchedule {
     weeks,
     roomList,
     totalRows: rows.length,
+  };
+}
+
+/**
+ * Merges multiple master schedule tabs (e.g., JADWAL I - 20261, JADWAL II - 20262,
+ * JADWAL III - 20262, JADWAL IV - 20262) into a single unified ParsedSchedule.
+ * Keeps week keys unique across tabs, sorts events & weeks chronologically,
+ * and deduplicates identical UIDs.
+ */
+export function mergeParsedSchedules(schedules: ParsedSchedule[]): ParsedSchedule {
+  if (schedules.length === 1) return schedules[0];
+
+  const eventMap = new Map<string, ScheduleEvent>();
+  const matrixRows: MatrixRow[] = [];
+  const weeks: WeekSummary[] = [];
+  const roomSet = new Set<string>();
+  let totalRows = 0;
+
+  schedules.forEach((sched, idx) => {
+    const prefix = `tab${idx + 1}`;
+    const keyMap = new Map<string, string>();
+
+    for (const w of sched.weeks) {
+      const nextKey = `${prefix}-${w.weekKey}`;
+      keyMap.set(w.weekKey, nextKey);
+      const tabLabel =
+        w.dateRangeLabel && schedules.length > 1
+          ? `${w.weekLabel} (${w.dateRangeLabel})`
+          : w.weekLabel;
+      weeks.push({
+        ...w,
+        weekKey: nextKey,
+        weekLabel: tabLabel,
+      });
+    }
+
+    for (const ev of sched.events) {
+      const nextKey = keyMap.get(ev.weekKey) ?? `${prefix}-${ev.weekKey}`;
+      const nextEv: ScheduleEvent = {
+        ...ev,
+        id: `${prefix}-${ev.id}`,
+        weekKey: nextKey,
+      };
+      if (!eventMap.has(nextEv.uid)) {
+        eventMap.set(nextEv.uid, nextEv);
+      }
+      for (const r of nextEv.roomTokens) {
+        roomSet.add(r);
+      }
+    }
+
+    for (const row of sched.matrixRows) {
+      const nextKey = keyMap.get(row.weekKey) ?? `${prefix}-${row.weekKey}`;
+      if (row.kind === 'slot') {
+        const nextCells: Partial<Record<CohortId, ScheduleEvent>> = {};
+        for (const [cid, ev] of Object.entries(row.cells)) {
+          if (ev) {
+            nextCells[cid as CohortId] = {
+              ...ev,
+              id: `${prefix}-${ev.id}`,
+              weekKey: nextKey,
+            };
+          }
+        }
+        matrixRows.push({
+          ...row,
+          weekKey: nextKey,
+          cells: nextCells,
+        });
+      } else {
+        matrixRows.push({
+          ...row,
+          weekKey: nextKey,
+        });
+      }
+    }
+
+    totalRows += sched.totalRows;
+  });
+
+  const cohortOrder = new Map(COHORT_LIST.map((c, idx) => [c.id, idx]));
+  const events = Array.from(eventMap.values()).sort((a, b) => {
+    if (a.dateIso !== b.dateIso) return a.dateIso.localeCompare(b.dateIso);
+    if (a.startTime !== b.startTime) return a.startTime.localeCompare(b.startTime);
+    return (cohortOrder.get(a.cohort) ?? 99) - (cohortOrder.get(b.cohort) ?? 99);
+  });
+
+  weeks.sort((a, b) => a.startIso.localeCompare(b.startIso));
+  const roomList = Array.from(roomSet).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+
+  return {
+    events,
+    matrixRows,
+    weeks,
+    roomList,
+    totalRows,
   };
 }
 

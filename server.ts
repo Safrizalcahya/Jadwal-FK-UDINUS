@@ -9,6 +9,7 @@ import { buildIcsCalendar } from './src/lib/calendarUtils.ts';
 import {
   computeScheduleDiff,
   mergeCohortEventsIntoSchedule,
+  mergeParsedSchedules,
   parseMasterScheduleCsv,
   parseSingleCohortCsv,
 } from './src/lib/scheduleParser.ts';
@@ -562,12 +563,21 @@ async function startServer() {
       let logSourceLabel: string;
 
       if (targetConfig.mode === 'master') {
-        const masterUrl = targetConfig.masterUrl.trim();
-        if (!masterUrl) {
+        const masterUrlList = targetConfig.masterUrl
+          .split(/[\r\n,]+/)
+          .map((u) => u.trim())
+          .filter((u) => u.length > 0);
+        if (masterUrlList.length === 0) {
           return { changed: false, skipped: true };
         }
-        const csvText = await fetchGoogleSheetCsv(masterUrl);
-        contentHash = sha256Hex(`master\n${csvText}`);
+        const csvList: string[] = [];
+        const hashParts: string[] = ['master'];
+        for (const tabUrl of masterUrlList) {
+          const csvText = await fetchGoogleSheetCsv(tabUrl);
+          csvList.push(csvText);
+          hashParts.push(csvText);
+        }
+        contentHash = sha256Hex(hashParts.join('\n===TAB===\n'));
         runtimeLastCheckedAt = checkedAt;
 
         if (trigger !== 'manual' && state.autoSync?.lastContentHash === contentHash) {
@@ -586,14 +596,23 @@ async function startServer() {
           return { changed: false };
         }
 
-        const parsed = parseMasterScheduleCsv(csvText);
-        if (parsed.events.length === 0) {
+        const parsedTabs: ParsedSchedule[] = [];
+        for (const csvText of csvList) {
+          const tabParsed = parseMasterScheduleCsv(csvText);
+          if (tabParsed.events.length > 0) {
+            parsedTabs.push(tabParsed);
+          }
+        }
+        if (parsedTabs.length === 0) {
           throw new Error(
             'Data CSV berhasil diunduh, namun tidak ada jadwal yang cocok dengan format kolom Gedung L.'
           );
         }
-        nextParsed = parsed;
-        nextSourceLabel = 'Google Sheets (Master Gedung L)';
+        nextParsed = mergeParsedSchedules(parsedTabs);
+        nextSourceLabel =
+          parsedTabs.length > 1
+            ? `Google Sheets (${parsedTabs.length} Tab Jadwal)`
+            : 'Google Sheets (Master Gedung L)';
         logSourceType =
           trigger === 'webhook'
             ? 'webhook'
@@ -605,6 +624,8 @@ async function startServer() {
             ? 'Sinkronisasi Langsung (Webhook)'
             : trigger === 'auto-poll'
             ? 'Sinkronisasi Otomatis (Master)'
+            : parsedTabs.length > 1
+            ? `Google Sheets (${parsedTabs.length} Tab)`
             : 'Google Sheets Master';
       } else {
         const targetCohorts: ('2026' | '2025' | '2024' | '2023')[] = [
