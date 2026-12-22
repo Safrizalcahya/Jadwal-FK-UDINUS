@@ -52,6 +52,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [checkingStatus, setCheckingStatus] = useState(true);
 
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
@@ -144,6 +145,10 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
   const handleAdminSetup = async (e: FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    if (!emailInput.trim()) {
+      setFeedback({ type: 'error', message: 'Masukkan email pemilik/admin terlebih dahulu.' });
+      return;
+    }
     if (passwordInput.length < 8) {
       setFeedback({ type: 'error', message: 'Password admin minimal 8 karakter.' });
       return;
@@ -154,19 +159,21 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     }
     setAuthBusy(true);
     try {
-      const next = await setupAdminPassword(passwordInput);
+      const { schedule: next, email } = await setupAdminPassword(emailInput, passwordInput);
       onDataUpdated(next);
       setAdminStatus({
         mode: 'server',
         configured: true,
         isSetupRequired: false,
         authenticated: true,
+        email,
       });
+      setEmailInput('');
       setPasswordInput('');
       setPasswordConfirm('');
       setFeedback({
         type: 'success',
-        message: 'Password pemilik berhasil diatur. Sekarang hanya Anda yang dapat mengubah jadwal.',
+        message: 'Akses pemilik berhasil dikunci untuk email terdaftar.',
       });
     } catch (err) {
       setFeedback({
@@ -181,17 +188,20 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
   const handleAdminLogin = async (e: FormEvent) => {
     e.preventDefault();
     setFeedback(null);
-    if (!passwordInput) {
-      setFeedback({ type: 'error', message: 'Masukkan password admin terlebih dahulu.' });
+    if (!emailInput.trim() || !passwordInput) {
+      setFeedback({ type: 'error', message: 'Masukkan email dan password admin terlebih dahulu.' });
       return;
     }
     setAuthBusy(true);
     try {
-      const next = await loginAdmin(passwordInput);
+      const { schedule: next, email } = await loginAdmin(emailInput, passwordInput);
       onDataUpdated(next);
       setAdminStatus((prev) =>
-        prev ? { ...prev, authenticated: true } : { mode: 'server', configured: true, isSetupRequired: false, authenticated: true }
+        prev
+          ? { ...prev, authenticated: true, email }
+          : { mode: 'server', configured: true, isSetupRequired: false, authenticated: true, email }
       );
+      setEmailInput('');
       setPasswordInput('');
       setFeedback({
         type: 'success',
@@ -200,7 +210,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     } catch (err) {
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Password admin salah.',
+        message: err instanceof Error ? err.message : 'Email atau password admin tidak sesuai.',
       });
     } finally {
       setAuthBusy(false);
@@ -209,7 +219,7 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
 
   const handleAdminLogout = async () => {
     await logoutAdmin();
-    setAdminStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    setAdminStatus((prev) => (prev ? { ...prev, authenticated: false, email: undefined } : prev));
     setMasterUrl('');
     setCohortUrls({ '2026': '', '2025': '', '2024': '', '2023': '' });
     setCsvText('');
@@ -331,7 +341,12 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
         </div>
 
         {isAuthenticatedAdmin && (
-          <div className="flex items-center gap-2 self-start lg:self-auto">
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+            {adminStatus?.email && (
+              <span className="text-xs text-slate-600 font-mono mr-1">
+                Admin aktif: <strong className="text-slate-900">{adminStatus.email}</strong>
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setShowResetConfirm(true)}
@@ -494,15 +509,42 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
                   : '02. Panel Pemilik / Admin (Terkunci)'}
               </h2>
               <p className="text-xs text-slate-600 leading-relaxed">
-                {adminStatus?.isSetupRequired
-                  ? 'Belum ada password admin yang diatur. Buat password pemilik sekali di sini agar hanya Anda yang dapat menyinkronkan atau mengubah jadwal.'
-                  : 'Hanya pemilik aplikasi yang dapat menarik pembaruan Google Sheets, mengunggah CSV, atau memulihkan jadwal. Pengunjung lain tetap dapat melihat jadwal dan berlangganan kalender.'}
+                {adminStatus?.isSetupRequired ? (
+                  <>
+                    Akses admin dikunci khusus untuk email pemilik{' '}
+                    <span className="font-mono text-slate-900">safrizal.cahya@adm.dinus.ac.id</span>.
+                    Masukkan email tersebut dan buat password admin sekali di sini.
+                  </>
+                ) : (
+                  <>
+                    Hanya akun pemilik{' '}
+                    <span className="font-mono text-slate-900">safrizal.cahya@adm.dinus.ac.id</span>{' '}
+                    yang dapat menarik pembaruan Google Sheets, mengunggah CSV, atau memulihkan jadwal. Pengunjung lain tetap dapat melihat jadwal dan berlangganan kalender.
+                  </>
+                )}
               </p>
             </div>
           </div>
 
           {adminStatus?.isSetupRequired ? (
             <form onSubmit={handleAdminSetup} className="space-y-3 pt-1">
+              <div>
+                <label
+                  htmlFor="admin-setup-email"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Email Pemilik / Admin
+                </label>
+                <input
+                  id="admin-setup-email"
+                  type="email"
+                  autoComplete="username"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="safrizal.cahya@adm.dinus.ac.id"
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
               <div>
                 <label
                   htmlFor="admin-setup-pass"
@@ -546,6 +588,23 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
             </form>
           ) : (
             <form onSubmit={handleAdminLogin} className="space-y-3 pt-1">
+              <div>
+                <label
+                  htmlFor="admin-login-email"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Email Pemilik / Admin
+                </label>
+                <input
+                  id="admin-login-email"
+                  type="email"
+                  autoComplete="username"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="safrizal.cahya@adm.dinus.ac.id"
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
               <div>
                 <label
                   htmlFor="admin-login-pass"

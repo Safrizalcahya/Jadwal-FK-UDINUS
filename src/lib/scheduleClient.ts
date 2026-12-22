@@ -122,34 +122,49 @@ export async function fetchAdminStatus(): Promise<AdminStatus> {
   };
 }
 
+export interface AdminAuthResult {
+  schedule: ScheduleApiResponse;
+  email?: string;
+}
+
 export async function setupAdminPassword(
+  email: string,
   password: string
-): Promise<ScheduleApiResponse> {
+): Promise<AdminAuthResult> {
   const res = await fetch('/api/admin/setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ email: email.trim(), password }),
   });
   const json = await res.json();
   if (!res.ok) {
     throw new Error(json?.error || 'Gagal mengatur password admin.');
   }
   adminTokenInMemory = typeof json.token === 'string' ? json.token : null;
-  return json.schedule as ScheduleApiResponse;
+  return {
+    schedule: json.schedule as ScheduleApiResponse,
+    email: typeof json.email === 'string' ? json.email : undefined,
+  };
 }
 
-export async function loginAdmin(password: string): Promise<ScheduleApiResponse> {
+export async function loginAdmin(
+  email: string,
+  password: string
+): Promise<AdminAuthResult> {
   const res = await fetch('/api/admin/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ email: email.trim(), password }),
   });
   const json = await res.json();
   if (!res.ok) {
-    throw new Error(json?.error || 'Password admin salah.');
+    throw new Error(json?.error || 'Email atau password admin tidak sesuai.');
   }
   adminTokenInMemory = typeof json.token === 'string' ? json.token : null;
-  return json.schedule as ScheduleApiResponse;
+  return {
+    schedule: json.schedule as ScheduleApiResponse,
+    email: typeof json.email === 'string' ? json.email : undefined,
+  };
 }
 
 export async function logoutAdmin(): Promise<void> {

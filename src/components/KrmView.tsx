@@ -58,6 +58,7 @@ export function KrmView({ schedule, onDataUpdated }: KrmViewProps) {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [localModeEnabled, setLocalModeEnabled] = useState(false);
 
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
@@ -126,6 +127,10 @@ export function KrmView({ schedule, onDataUpdated }: KrmViewProps) {
   const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setNotice(null);
+    if (!emailInput.trim()) {
+      setNotice({ type: 'error', message: 'Masukkan email pemilik/admin terlebih dahulu.' });
+      return;
+    }
     if (adminStatus?.isSetupRequired) {
       if (passwordInput.length < 8) {
         setNotice({ type: 'error', message: 'Password admin minimal 8 karakter.' });
@@ -137,14 +142,16 @@ export function KrmView({ schedule, onDataUpdated }: KrmViewProps) {
       }
       setAuthBusy(true);
       try {
-        const next = await setupAdminPassword(passwordInput);
+        const { schedule: next, email } = await setupAdminPassword(emailInput, passwordInput);
         onDataUpdated(next);
         setAdminStatus({
           mode: 'server',
           configured: true,
           isSetupRequired: false,
           authenticated: true,
+          email,
         });
+        setEmailInput('');
         setPasswordInput('');
         setPasswordConfirm('');
       } catch (err) {
@@ -164,18 +171,19 @@ export function KrmView({ schedule, onDataUpdated }: KrmViewProps) {
     }
     setAuthBusy(true);
     try {
-      const next = await loginAdmin(passwordInput);
+      const { schedule: next, email } = await loginAdmin(emailInput, passwordInput);
       onDataUpdated(next);
       setAdminStatus((prev) =>
         prev
-          ? { ...prev, authenticated: true }
-          : { mode: 'server', configured: true, isSetupRequired: false, authenticated: true }
+          ? { ...prev, authenticated: true, email }
+          : { mode: 'server', configured: true, isSetupRequired: false, authenticated: true, email }
       );
+      setEmailInput('');
       setPasswordInput('');
     } catch (err) {
       setNotice({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Password admin salah.',
+        message: err instanceof Error ? err.message : 'Email atau password admin tidak sesuai.',
       });
     } finally {
       setAuthBusy(false);
@@ -474,12 +482,31 @@ export function KrmView({ schedule, onDataUpdated }: KrmViewProps) {
                     : 'Panel KRM Dosen (Khusus Admin)'}
                 </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Karena dokumen KRM memuat data NPP/NIDN dan email dosen, halaman ini dikunci khusus pemilik aplikasi.
+                  Karena dokumen KRM memuat data NPP/NIDN dan email dosen, halaman ini dikunci khusus untuk{' '}
+                  <span className="font-mono text-slate-900">safrizal.cahya@adm.dinus.ac.id</span>.
                 </p>
               </div>
             </div>
 
             <form onSubmit={handleAuthSubmit} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="krm-admin-email"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Email Pemilik / Admin
+                </label>
+                <input
+                  id="krm-admin-email"
+                  type="email"
+                  autoComplete="username"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="safrizal.cahya@adm.dinus.ac.id"
+                  className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"
+                />
+              </div>
+
               <div>
                 <label
                   htmlFor="krm-admin-pass"
@@ -492,6 +519,7 @@ export function KrmView({ schedule, onDataUpdated }: KrmViewProps) {
                 <input
                   id="krm-admin-pass"
                   type="password"
+                  autoComplete={adminStatus?.isSetupRequired ? 'new-password' : 'current-password'}
                   value={passwordInput}
                   onChange={(e) => setPasswordInput(e.target.value)}
                   className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B3B6E]/25"

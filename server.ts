@@ -88,9 +88,22 @@ function verifyPlainConstantTime(input: string, secret: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function signAdminToken(): string {
+function getAdminEmail(): string {
+  return (process.env.ADMIN_EMAIL ?? 'safrizal.cahya@adm.dinus.ac.id')
+    .trim()
+    .toLowerCase();
+}
+
+function isAuthorizedAdminEmail(input: string): boolean {
+  const normalized = input.trim().toLowerCase();
+  if (!normalized) return false;
+  return verifyPlainConstantTime(normalized, getAdminEmail());
+}
+
+function signAdminToken(email: string): string {
   const payload = {
     role: 'admin',
+    email: email.trim().toLowerCase(),
     jti: crypto.randomBytes(12).toString('hex'),
     exp: Date.now() + TOKEN_TTL_MS,
   };
@@ -99,7 +112,7 @@ function signAdminToken(): string {
   return `${encoded}.${sig}`;
 }
 
-function verifyAdminToken(token: string | null): { valid: boolean; jti?: string } {
+function verifyAdminToken(token: string | null): { valid: boolean; jti?: string; email?: string } {
   if (!token) return { valid: false };
   const dot = token.indexOf('.');
   if (dot <= 0) return { valid: false };
@@ -121,15 +134,22 @@ function verifyAdminToken(token: string | null): { valid: boolean; jti?: string 
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as {
       role?: string;
+      email?: string;
       jti?: string;
       exp?: number;
     };
-    if (payload.role !== 'admin' || typeof payload.exp !== 'number' || !payload.jti) {
+    if (
+      payload.role !== 'admin' ||
+      typeof payload.email !== 'string' ||
+      !isAuthorizedAdminEmail(payload.email) ||
+      typeof payload.exp !== 'number' ||
+      !payload.jti
+    ) {
       return { valid: false };
     }
     if (Date.now() > payload.exp) return { valid: false };
     if (revokedTokenIds.has(payload.jti)) return { valid: false };
-    return { valid: true, jti: payload.jti };
+    return { valid: true, jti: payload.jti, email: payload.email };
   } catch {
     return { valid: false };
   }
@@ -422,16 +442,18 @@ async function startServer() {
   app.get('/api/admin/status', (req: Request, res: Response) => {
     const envSet = getEnvAdminPassword().length > 0;
     const hashSet = Boolean(state.adminPasswordHash);
+    const check = verifyAdminToken(extractBearerToken(req));
     const status: AdminStatus = {
       mode: 'server',
       configured: envSet || hashSet,
       isSetupRequired: !envSet && !hashSet,
-      authenticated: isAdminAuthenticated(req),
+      authenticated: check.valid,
+      email: check.valid ? check.email : undefined,
     };
     res.json(status);
   });
 
-  // One-time first-run admin password setup (locked once env password or saved hash exists)
+  // One-time first-run admin password setup (locked to ADMIN_EMAIL and locked permanently once set)
   app.post('/api/admin/setup', (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (isRateLimited(ip)) {
@@ -443,6 +465,15 @@ async function startServer() {
     if (getEnvAdminPassword().length > 0 || state.adminPasswordHash) {
       res.status(403).json({
         error: 'Akun admin sudah diatur dan terkunci. Gunakan form login.',
+      });
+      return;
+    }
+
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
+    if (!isAuthorizedAdminEmail(email)) {
+      recordAttempt(ip);
+      res.status(403).json({
+        error: 'Hanya email pemilik terdaftar yang diizinkan mengatur akses admin.',
       });
       return;
     }
@@ -463,14 +494,15 @@ async function startServer() {
     saveState(state);
     clearAttempts(ip);
 
-    const token = signAdminToken();
+    const token = signAdminToken(getAdminEmail());
     res.json({
       token,
+      email: getAdminEmail(),
       schedule: buildApiResponse(true),
     });
   });
 
-  // Admin login endpoint (rate-limited, timing-safe check)
+  // Admin login endpoint (rate-limited, timing-safe email + password check)
   app.post('/api/admin/login', (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (isRateLimited(ip)) {
@@ -480,17 +512,23 @@ async function startServer() {
       return;
     }
 
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!password) {
+    if (!email.trim() || !password) {
       recordAttempt(ip);
-      res.status(400).json({ error: 'Masukkan password admin.' });
+      res.status(400).json({ error: 'Masukkan email dan password admin.' });
+      return;
+    }
+
+    if (!isAuthorizedAdminEmail(email)) {
+      recordAttempt(ip);
+      res.status(401).json({ error: 'Email atau password admin tidak sesuai.' });
       return;
     }
 
     const envPass = getEnvAdminPassword();
     let ok = false;
     if (envPass.length > 0) {
-      // Configured environment secret always overrides any claimed fallback hash
       ok = verifyPlainConstantTime(password, envPass);
     } else if (state.adminPasswordHash) {
       ok = verifyPasswordScrypt(password, state.adminPasswordHash);
@@ -503,14 +541,15 @@ async function startServer() {
 
     if (!ok) {
       recordAttempt(ip);
-      res.status(401).json({ error: 'Password admin salah.' });
+      res.status(401).json({ error: 'Email atau password admin tidak sesuai.' });
       return;
     }
 
     clearAttempts(ip);
-    const token = signAdminToken();
+    const token = signAdminToken(getAdminEmail());
     res.json({
       token,
+      email: getAdminEmail(),
       schedule: buildApiResponse(true),
     });
   });

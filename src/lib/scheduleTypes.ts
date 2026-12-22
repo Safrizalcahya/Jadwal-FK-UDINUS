@@ -216,5 +216,6 @@ export interface AdminStatus {
   configured: boolean;
   isSetupRequired: boolean;
   authenticated: boolean;
+  email?: string;
 }
 
