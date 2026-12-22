@@ -1,7 +1,13 @@
 import { CalendarPlus, Menu, X } from 'lucide-react';
 import { useState } from 'react';
 
-export type AppTab = 'jadwal' | 'matriks' | 'ruang' | 'tabrakan' | 'sinkronisasi';
+export type AppTab =
+  | 'jadwal'
+  | 'matriks'
+  | 'ruang'
+  | 'tabrakan'
+  | 'krm'
+  | 'sinkronisasi';
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -11,9 +17,10 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'jadwal', label: 'Jadwal' },
-  { id: 'matriks', label: 'Matriks Gedung L' },
+  { id: 'matriks', label: 'Matriks' },
   { id: 'ruang', label: 'Ruang & Lab' },
-  { id: 'tabrakan', label: 'Cek Tabrakan' },
+  { id: 'tabrakan', label: 'Tabrakan' },
+  { id: 'krm', label: 'KRM Dosen' },
   { id: 'sinkronisasi', label: 'Sinkronisasi' },
 ];
 

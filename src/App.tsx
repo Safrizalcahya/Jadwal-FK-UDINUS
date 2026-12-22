@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { CalendarExportModal } from './components/CalendarExportModal.tsx';
 import { ConflictView } from './components/ConflictView.tsx';
 import { EventDetailDrawer } from './components/EventDetailDrawer.tsx';
+import { KrmView } from './components/KrmView.tsx';
 import { MatrixView } from './components/MatrixView.tsx';
 import { RoomView } from './components/RoomView.tsx';
 import { ScheduleView } from './components/ScheduleView.tsx';
@@ -140,6 +141,10 @@ export default function App() {
                 schedule={data.schedule}
                 onSelectEvent={setSelectedEvent}
               />
+            )}
+
+            {activeTab === 'krm' && (
+              <KrmView schedule={data.schedule} onDataUpdated={setData} />
             )}
 
             {activeTab === 'sinkronisasi' && (
