@@ -9,6 +9,12 @@ import {
   Upload,
 } from 'lucide-react';
 import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { buildIcsCalendar, triggerIcsDownload } from '../lib/calendarUtils.ts';
+import {
+  resetScheduleData,
+  syncMasterCsv,
+  syncSheetUrl,
+} from '../lib/scheduleClient.ts';
 import {
   COHORT_LIST,
   type ScheduleApiResponse,
@@ -91,29 +97,27 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     }
   };
 
+  const handleDownloadFeedIcs = (id: string, label: string) => {
+    const filtered = data.schedule.events.filter((e) => {
+      if (id === 'all') return true;
+      if (id === 'mahasiswa') return ['2026', '2025', '2024', '2023'].includes(e.cohort);
+      return e.cohort === id;
+    });
+    const ics = buildIcsCalendar(filtered, `Jadwal FK Udinus — ${label}`, data.sequence);
+    triggerIcsDownload(ics, `jadwal-fk-udinus-${id}.ics`);
+  };
+
   const handleSheetSync = async (e: FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     setSyncingUrl(true);
     try {
-      const res = await fetch('/api/sync/sheet-url', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode,
-          masterUrl,
-          cohortUrls,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json?.error || 'Gagal menyinkronkan Google Sheets.');
-      }
-      onDataUpdated(json as ScheduleApiResponse);
-      const latest = (json as ScheduleApiResponse).logs[0];
+      const next = await syncSheetUrl(data, mode, masterUrl, cohortUrls);
+      onDataUpdated(next);
+      const latest = next.logs[0];
       setFeedback({
         type: 'success',
-        message: `Sinkronisasi berhasil. ${latest.totalEvents} agenda dimuat (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${json.sequence}.`,
+        message: `Sinkronisasi berhasil. ${latest.totalEvents} agenda dimuat (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${next.sequence}.`,
       });
     } catch (err) {
       setFeedback({
@@ -150,23 +154,16 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     }
     setSyncingCsv(true);
     try {
-      const res = await fetch('/api/sync/master-csv', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          csvText,
-          label: csvLabel.trim() || 'Unggah CSV Manual',
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json?.error || 'Gagal memproses berkas CSV.');
-      }
-      onDataUpdated(json as ScheduleApiResponse);
-      const latest = (json as ScheduleApiResponse).logs[0];
+      const next = await syncMasterCsv(
+        data,
+        csvText,
+        csvLabel.trim() || 'Unggah CSV Manual'
+      );
+      onDataUpdated(next);
+      const latest = next.logs[0];
       setFeedback({
         type: 'success',
-        message: `CSV berhasil diterapkan. ${latest.totalEvents} agenda aktif (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${json.sequence}.`,
+        message: `CSV berhasil diterapkan. ${latest.totalEvents} agenda aktif (+${latest.addedCount} baru, ~${latest.modifiedCount} diubah, -${latest.removedCount} dihapus). Revisi kalender #${next.sequence}.`,
       });
       setCsvText('');
       setCsvLabel('');
@@ -184,12 +181,8 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
     setResetting(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/sync/reset', { method: 'POST' });
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json?.error || 'Gagal memulihkan data asli.');
-      }
-      onDataUpdated(json as ScheduleApiResponse);
+      const next = await resetScheduleData();
+      onDataUpdated(next);
       setShowResetConfirm(false);
       setMasterUrl('');
       setCohortUrls({ '2026': '', '2025': '', '2024': '', '2023': '' });
@@ -307,14 +300,14 @@ export function SyncView({ data, onDataUpdated }: SyncViewProps) {
                             </>
                           )}
                         </button>
-                        <a
-                          href={`/api/calendar.ics?cohort=${encodeURIComponent(row.id)}`}
-                          download={`jadwal-fk-udinus-${row.id}.ics`}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800"
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadFeedIcs(row.id, row.label)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
                           <span>.ics</span>
-                        </a>
+                        </button>
                       </div>
                     </td>
                   </tr>

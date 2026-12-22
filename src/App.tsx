@@ -7,6 +7,7 @@ import { RoomView } from './components/RoomView.tsx';
 import { ScheduleView } from './components/ScheduleView.tsx';
 import { SyncView } from './components/SyncView.tsx';
 import { TopBar, type AppTab } from './components/TopBar.tsx';
+import { loadScheduleData } from './lib/scheduleClient.ts';
 import type {
   CohortId,
   ScheduleApiResponse,
@@ -28,17 +29,13 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/schedule');
-      if (!res.ok) {
-        throw new Error(`Server mengembalikan status ${res.status}.`);
-      }
-      const json = (await res.json()) as ScheduleApiResponse;
+      const json = await loadScheduleData();
       setData(json);
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : 'Gagal memuat jadwal dari server. Silakan coba lagi.'
+          : 'Gagal memuat jadwal. Silakan coba lagi.'
       );
     } finally {
       setLoading(false);
